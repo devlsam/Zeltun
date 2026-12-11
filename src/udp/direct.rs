@@ -60,14 +60,13 @@ impl DirectUdpSession {
         let _ = sock.set_recv_buffer_size(buf_size);
         let _ = sock.set_send_buffer_size(buf_size);
 
+        bind_socket_to_if(sock.as_raw_socket() as _, phys_if_index, false)?;
         if lan_ip != [0, 0, 0, 0] {
             let local_ip = std::net::Ipv4Addr::from(lan_ip);
             let local_addr = SocketAddr::new(std::net::IpAddr::V4(local_ip), 0);
-            let _ = sock.bind(&local_addr.into());
-        }
-
-        if phys_if_index > 0 {
-            bind_socket_to_if(sock.as_raw_socket() as _, phys_if_index);
+            sock.bind(&local_addr.into()).map_err(|error| {
+                std::io::Error::new(error.kind(), format!("local address bind {local_addr}: {error}"))
+            })?;
         }
 
         disable_udp_connreset(sock.as_raw_socket() as _);

@@ -2,16 +2,12 @@ use std::ffi::c_void;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE, LUID};
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryW,
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-
-#[link(name = "iphlpapi")]
-extern "system" {
-    pub fn ConvertInterfaceLuidToIndex(interface_luid: *const LUID, interface_index: *mut u32) -> u32;
-}
 
 pub type WintunAdapterHandle = *mut c_void;
 pub type WintunSessionHandle = *mut c_void;
@@ -23,7 +19,8 @@ pub type FnWintunCreateAdapter = unsafe extern "system" fn(
 ) -> WintunAdapterHandle;
 pub type FnWintunOpenAdapter = unsafe extern "system" fn(name: *const u16) -> WintunAdapterHandle;
 pub type FnWintunCloseAdapter = unsafe extern "system" fn(adapter: WintunAdapterHandle);
-pub type FnWintunGetAdapterLUID = unsafe extern "system" fn(adapter: WintunAdapterHandle, luid: *mut LUID) -> u32;
+pub type FnWintunGetAdapterLUID =
+    unsafe extern "system" fn(adapter: WintunAdapterHandle, luid: *mut NET_LUID_LH);
 pub type FnWintunStartSession = unsafe extern "system" fn(adapter: WintunAdapterHandle, capacity: u32) -> WintunSessionHandle;
 pub type FnWintunEndSession = unsafe extern "system" fn(session: WintunSessionHandle);
 pub type FnWintunGetReadWaitEvent = unsafe extern "system" fn(session: WintunSessionHandle) -> HANDLE;

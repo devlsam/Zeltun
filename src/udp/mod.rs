@@ -11,10 +11,10 @@ pub use socks5::*;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::config::live_config;
 use crate::driver::WintunSession;
@@ -67,14 +67,18 @@ impl UdpManager {
                     for (&port, entry) in g.iter() {
                         let timeout = if entry.is_dns { 5_000 } else { idle_ms };
                         if now_ms.saturating_sub(entry.last_active.load(Ordering::Relaxed)) > timeout || entry.closed.load(Ordering::Acquire) {
-                            entry.closed.store(true, Ordering::Release);
+                            entry.close();
                             to_remove.push(port);
                         }
                     }
                 }
                 if !to_remove.is_empty() {
                     if let Ok(mut g) = sessions_clean.write() {
-                        for p in to_remove { g.remove(&p); }
+                        for p in to_remove {
+                            if g.get(&p).is_some_and(|entry| entry.closed.load(Ordering::Acquire)) {
+                                g.remove(&p);
+                            }
+                        }
                         if use_live { ACTIVE_UDP.store(g.len() as u32, Ordering::Release); }
                     }
                 }
@@ -123,7 +127,7 @@ impl UdpManager {
                 entry.touch_and_send(now_ms, dst_ip, dst_port, payload);
                 return;
             }
-            entry.closed.store(true, Ordering::Release);
+            entry.close();
             resolved = Some((pid, new_action));
         }
 
@@ -155,6 +159,8 @@ impl UdpManager {
             last_dst: AtomicU64::new(pack_udp_dst(dst_ip, dst_port)),
             last_active: AtomicI64::new(now_ms),
             closed: Arc::new(AtomicBool::new(false)),
+            closed_event: Notify::new(),
+            direct_pending: AtomicUsize::new(0),
             is_dns,
             action,
             rule_ver: AtomicU32::new(cur_ver),
@@ -164,7 +170,7 @@ impl UdpManager {
             if g.len() >= 512 {
                 if let Some(p) = g.iter().min_by_key(|(_, e)| e.last_active.load(Ordering::Relaxed)).map(|(&p, _)| p) {
                     if let Some(old) = g.remove(&p) {
-                        old.closed.store(true, Ordering::Release);
+                        old.close();
                     }
                 }
             }

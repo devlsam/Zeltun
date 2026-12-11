@@ -1,7 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use super::session::WintunSession;
 use crate::config::{OPTIONS, OPT_BLOCK_QUIC, OPT_CLEAN_DNS, OPT_MSS_CLAMP};
@@ -23,12 +21,11 @@ pub fn start_packet_worker(
     udp_manager: Arc<UdpManager>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let read_event = session.read_event();
-
         while running.load(Ordering::Acquire) {
             let mut processed = false;
             for _ in 0..64 {
-                let Some(pkt) = session.receive_packet() else { break };
+                let Some(mut packet) = session.receive_packet() else { break };
+                let pkt = packet.as_mut_slice();
                 processed = true;
                 let pkt_len = pkt.len();
                 RX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
@@ -48,7 +45,7 @@ pub fn start_packet_worker(
                                 clamp_tcp_mss(pkt, OPTIONS.get_mss());
                             }
                             if rewrite_inbound_tcp(pkt, tun_ip, tun_gw, listen_port) {
-                                if session.inject_packet(pkt) {
+                                if packet.reinject() {
                                     TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
                                 }
                             }
@@ -57,7 +54,7 @@ pub fn start_packet_worker(
                                 clamp_tcp_mss(pkt, OPTIONS.get_mss());
                             }
                             if rewrite_outbound_tcp(pkt, tun_ip, tun_gw, listen_port) {
-                                if session.inject_packet(pkt) {
+                                if packet.reinject() {
                                     TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
                                 }
                             }
@@ -78,7 +75,7 @@ pub fn start_packet_worker(
                             if is_quic_long {
                                 let mut icmp_buf = [0u8; 64];
                                 if let Some(icmp_len) = build_icmp_port_unreachable(pkt, &mut icmp_buf) {
-                                    if session.inject_packet(&icmp_buf[..icmp_len]) {
+                                    if packet.inject_packet(&icmp_buf[..icmp_len]) {
                                         TX_BYTES.fetch_add(icmp_len as u64, Ordering::Relaxed);
                                     }
                                 }
@@ -99,20 +96,15 @@ pub fn start_packet_worker(
                         pkt[ihl + 2..ihl + 4].copy_from_slice(&[0, 0]);
                         let icmp_csum = calc_icmp_checksum(&pkt[ihl..pkt_len]);
                         pkt[ihl + 2..ihl + 4].copy_from_slice(&icmp_csum.to_be_bytes());
-                        if session.inject_packet(pkt) {
+                        if packet.reinject() {
                             TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
                         }
                     }
                 }
-                session.release_receive_packet(pkt);
             }
 
             if !processed {
-                if !read_event.is_null() {
-                    unsafe { WaitForSingleObject(read_event, 25); }
-                } else {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                session.wait_for_packets();
             }
         }
     })

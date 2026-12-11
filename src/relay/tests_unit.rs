@@ -2,8 +2,53 @@ use super::*;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+#[tokio::test]
+async fn relay_preserves_delayed_response_after_upload_half_close() {
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    let upload = b"upload body";
+    let response = b"delayed response";
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = TcpStream::connect(upstream_listener.local_addr().unwrap()).await.unwrap();
+    let (mut server, _) = upstream_listener.accept().await.unwrap();
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(redirect_listener.local_addr().unwrap()).await.unwrap();
+    let (incoming, _) = redirect_listener.accept().await.unwrap();
+
+    let transfer = async {
+        client.write_all(upload).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, response);
+    };
+    let reply = async {
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, upload);
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        server.write_all(response).await.unwrap();
+        server.shutdown().await.unwrap();
+    };
+
+    let (_, _, relay_result) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(transfer, reply, relay_tcp_counted(incoming, upstream, &BYTES))
+    }).await.expect("transfer and relay should complete");
+    relay_result.unwrap();
+    assert_eq!(BYTES.load(Ordering::Relaxed), (upload.len() + response.len()) as u64);
+}
+
+#[test]
+fn outgoing_interface_bind_surfaces_winsock_error() {
+    use windows_sys::Win32::Networking::WinSock::INVALID_SOCKET;
+
+    let error = bind_socket_to_if(INVALID_SOCKET, 1, false).unwrap_err();
+    assert!(error.to_string().contains("interface bind if_index=1"));
+}
 
 #[tokio::test]
 async fn test_socks5_loopback_connect() {

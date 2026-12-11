@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -68,20 +68,36 @@ pub async fn dial_socks5_tcp(
     lan_ip: [u8; 4],
 ) -> std::io::Result<TcpStream> {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let mut stream = connect_socks5_stream(socks_addr, if_index, lan_ip).await?;
-        socks5_handshake(&mut stream).await?;
-
-        let req = [
-            0x05, 0x01, 0x00, 0x01,
-            dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
-            (dst_port >> 8) as u8, (dst_port & 0xff) as u8,
-        ];
-        stream.write_all(&req).await?;
-        drain_socks5_reply(&mut stream).await?;
-        Ok(stream)
+        let stream = connect_socks5_stream(socks_addr, if_index, lan_ip).await?;
+        socks5_connect_stream(stream, SocketAddr::from((dst_ip, dst_port))).await
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "socks5 connect timeout"))?
+}
+
+pub(crate) async fn socks5_connect_stream(
+    mut stream: TcpStream,
+    destination: SocketAddr,
+) -> std::io::Result<TcpStream> {
+    socks5_handshake(&mut stream).await?;
+    let mut request = [0; 22];
+    request[..3].copy_from_slice(&[0x05, 0x01, 0x00]);
+    let port_offset = match destination.ip() {
+        IpAddr::V4(ip) => {
+            request[3] = 0x01;
+            request[4..8].copy_from_slice(&ip.octets());
+            8
+        }
+        IpAddr::V6(ip) => {
+            request[3] = 0x04;
+            request[4..20].copy_from_slice(&ip.octets());
+            20
+        }
+    };
+    request[port_offset..port_offset + 2].copy_from_slice(&destination.port().to_be_bytes());
+    stream.write_all(&request[..port_offset + 2]).await?;
+    drain_socks5_reply(&mut stream).await?;
+    Ok(stream)
 }
 
 pub async fn dial_socks5_tcp_domain(

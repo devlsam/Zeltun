@@ -1,5 +1,7 @@
 use super::*;
-use tokio::net::UdpSocket;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
 
 #[test]
 fn test_socks5_udp_header_roundtrip() {
@@ -65,4 +67,129 @@ fn test_pack_udp_dst_and_proxy_pid_idempotency() {
 
     router.set_proxy_pid(5353);
     assert_eq!(router.rule_version(), initial_ver + 2);
+}
+
+#[tokio::test]
+async fn direct_udp_does_not_overtake_a_queued_packet() {
+    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = [127, 0, 0, 1];
+    let port = remote.local_addr().unwrap().port();
+    let direct = Arc::new(DirectUdpSession::new(0, destination).unwrap());
+
+    direct.send_packet(destination, port, b"ready").await.unwrap();
+    direct.try_send_packet(destination, port, b"fast path available").unwrap();
+
+    let (sender, mut receiver) = mpsc::channel(2);
+    sender.try_send((destination, port, b"older".to_vec())).unwrap();
+    let entry = UdpNatEntry {
+        sender,
+        direct: Some(direct),
+        proxy: OnceLock::new(),
+        last_dst: AtomicU64::new(0),
+        last_active: AtomicI64::new(0),
+        closed: Arc::new(AtomicBool::new(false)),
+        closed_event: Notify::new(),
+        direct_pending: AtomicUsize::new(1),
+        is_dns: false,
+        action: RouteAction::Direct,
+        rule_ver: AtomicU32::new(0),
+    };
+
+    entry.send_outbound(destination, port, b"newer");
+
+    assert_eq!(receiver.try_recv().unwrap().2, b"older");
+    assert_eq!(receiver.try_recv().unwrap().2, b"newer");
+    assert_eq!(entry.direct_pending.load(Ordering::Acquire), 2);
+
+    entry.close();
+    tokio::time::timeout(Duration::from_secs(1), entry.closed_event.notified())
+        .await
+        .expect("an idle Direct receiver must be woken when the session closes");
+}
+
+fn start_test_proxy(listener: &TcpListener) -> Arc<UdpNatEntry> {
+    let (sender, receiver) = mpsc::channel(2);
+    let entry = Arc::new(UdpNatEntry {
+        sender,
+        direct: None,
+        proxy: OnceLock::new(),
+        last_dst: AtomicU64::new(0),
+        last_active: AtomicI64::new(0),
+        closed: Arc::new(AtomicBool::new(false)),
+        closed_event: Notify::new(),
+        direct_pending: AtomicUsize::new(0),
+        is_dns: false,
+        action: RouteAction::Proxy,
+        rule_ver: AtomicU32::new(0),
+    });
+    entry.send_outbound([127, 0, 0, 1], 12345, b"ping");
+    spawn_udp_session_worker(
+        &tokio::runtime::Handle::current(),
+        entry.clone(),
+        receiver,
+        listener.local_addr().unwrap(),
+        0,
+        [0; 4],
+        [198, 18, 0, 2],
+        50000,
+        Arc::new(WintunSession::closed_for_test()),
+        Instant::now(),
+    );
+    entry
+}
+
+#[tokio::test]
+async fn closing_idle_proxy_session_releases_tcp_and_udp_sockets() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port().to_be_bytes();
+        let entry = start_test_proxy(&listener);
+        let (mut control, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        control.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        control.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0; 10];
+        control.read_exact(&mut request).await.unwrap();
+        assert_eq!(request[..4], [5, 3, 0, 1]);
+        control
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, relay_port[0], relay_port[1]])
+            .await
+            .unwrap();
+
+        let mut packet = [0; 64];
+        let (len, client) = relay.recv_from(&mut packet).await.unwrap();
+        assert_eq!(&packet[10..len], b"ping");
+        assert!(entry.proxy.get().and_then(std::sync::Weak::upgrade).is_some());
+
+        // The relay sends no datagrams and keeps TCP open until the client closes it.
+        entry.close();
+        assert_eq!(control.read(&mut packet).await.unwrap(), 0);
+        entry.sender.closed().await;
+        // Keep the NAT entry alive to detect a socket retained by its fast send cache.
+        assert!(entry.proxy.get().unwrap().upgrade().is_none());
+        assert!(std::net::UdpSocket::bind(client).is_ok());
+    })
+    .await
+    .expect("an expired session must close a silent SOCKS association");
+}
+
+#[tokio::test]
+async fn closing_proxy_session_cancels_pending_socks_handshake() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let entry = start_test_proxy(&listener);
+        let (mut control, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        control.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+
+        entry.close();
+        assert_eq!(control.read(&mut greeting).await.unwrap(), 0);
+        entry.sender.closed().await;
+        assert!(entry.proxy.get().is_none());
+    })
+    .await
+    .expect("an expired session must close TCP while waiting for the SOCKS handshake");
 }
