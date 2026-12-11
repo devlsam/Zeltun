@@ -84,9 +84,26 @@ pub fn apply_adapter_dns_and_nrpt(adapter_name: &str) {
 }
 
 pub fn install_ipv4_two_halves(tun_if_index: u32, tun_gw: &str) {
+    let _ = try_install_ipv4_two_halves(tun_if_index, tun_gw);
+}
+
+fn try_install_ipv4_two_halves(tun_if_index: u32, tun_gw: &str) -> Result<(), String> {
     let tun_if_str = format!("{}", tun_if_index);
-    run_quiet("route", &["add", "0.0.0.0", "mask", "128.0.0.0", tun_gw, "metric", "1", "if", &tun_if_str]);
-    run_quiet("route", &["add", "128.0.0.0", "mask", "128.0.0.0", tun_gw, "metric", "1", "if", &tun_if_str]);
+    for network in ["0.0.0.0", "128.0.0.0"] {
+        let output = Command::new("route")
+            .args(["add", network, "mask", "128.0.0.0", tun_gw, "metric", "1", "if", &tun_if_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|error| format!("Install Wintun route {network}/1: {error}"))?;
+        if !output.status.success() {
+            let detail = if output.stderr.is_empty() { &output.stdout } else { &output.stderr };
+            return Err(format!(
+                "Install Wintun route {network}/1: {} {}",
+                output.status, String::from_utf8_lossy(detail).trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn remove_ipv4_two_halves(tun_gw: &str) {
@@ -105,10 +122,15 @@ pub fn remove_ipv6_blackhole() {
 }
 
 pub fn install_two_halves_routes(tun_if_index: u32, tun_gw: &str) {
-    install_ipv4_two_halves(tun_if_index, tun_gw);
+    let _ = try_install_two_halves_routes(tun_if_index, tun_gw);
+}
+
+pub(crate) fn try_install_two_halves_routes(tun_if_index: u32, tun_gw: &str) -> Result<(), String> {
+    try_install_ipv4_two_halves(tun_if_index, tun_gw)?;
     if live_config().ipv6_block() {
         install_ipv6_blackhole();
     }
+    Ok(())
 }
 
 pub fn remove_two_halves_routes(tun_gw: &str) {

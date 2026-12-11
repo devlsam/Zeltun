@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, CString};
+use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
 pub type ZeltunLogCallback = extern "C" fn(level: u8, msg: *const c_char);
@@ -32,8 +33,8 @@ fn state() -> &'static Mutex<LogState> {
 pub fn push_log(level: u8, msg: impl Into<String>) {
     let text = msg.into();
     match level {
-        LOG_ERROR => eprintln!("[ZELTUN ERR] {}", text),
-        _ => println!("[ZELTUN] {}", text),
+        LOG_ERROR => { let _ = writeln!(std::io::stderr(), "[ZELTUN ERR] {text}"); }
+        _ => { let _ = writeln!(std::io::stdout(), "[ZELTUN] {text}"); }
     }
 
     let cb = {
@@ -67,6 +68,18 @@ pub fn clear_last_error() {
     if let Ok(mut guard) = state().lock() {
         guard.last_error.clear();
     }
+}
+
+pub(crate) fn set_transition_error() {
+    if let Ok(mut guard) = state().lock() {
+        guard.last_error = "Zeltun is starting or stopping".to_owned();
+    }
+}
+
+// Do not dispatch a foreign callback when a caller could be reentering it.
+pub(crate) fn set_error_quiet(message: &str) {
+    let mut guard = state().lock().unwrap_or_else(|error| error.into_inner());
+    guard.last_error = message.to_owned();
 }
 
 /// Pops the oldest buffered log entry for non-blocking host polling.

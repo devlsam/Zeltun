@@ -1,34 +1,75 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::config::{live_config, OPTIONS, OPT_SNI_SNIFF};
+use crate::config::{live_config, push_log, LOG_INFO, LOG_WARN, OPTIONS, OPT_SNI_SNIFF, OPT_TRACE_TCP_ROUTES};
 use crate::ffi::{ACTIVE_CONNS, DIRECT_BYTES, DROPPED_PKTS, PROXY_BYTES, ROUTER};
 use crate::packet::SESSIONS;
-use crate::proc::RESOLVER;
+use crate::proc::{NAME_MAX_LEN, RESOLVER, TCP_OWNER_RETRY_DELAY};
 use crate::relay::{dial_direct_tcp, dial_socks5_tcp, dial_socks5_tcp_domain, parse_tls_sni, relay_tcp_counted};
 use crate::router::{RouteAction, SplitMode};
 
-async fn resolve_tcp_action(src_port: u16, dst_ip: [u8; 4]) -> RouteAction {
-    let Some(router) = ROUTER.get() else {
-        return RouteAction::Proxy;
-    };
-    if router.is_bypassed_ip(dst_ip) {
-        return RouteAction::Direct;
+struct TcpRoute {
+    action: RouteAction,
+    reason: &'static str,
+    effective_mode: SplitMode,
+    native_exclude: bool,
+    owner: Option<(u32, [u8; NAME_MAX_LEN], usize)>,
+}
+
+impl std::fmt::Display for TcpRoute {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (pid, name) = self.owner.as_ref().map_or((0, &[][..]), |(pid, name, len)| {
+            (*pid, &name[..*len])
+        });
+        let process = if name.is_empty() { "unknown".into() } else { String::from_utf8_lossy(name) };
+        write!(
+            out, "route={:?} reason={} effective_mode={:?} native_exclude={} pid={pid} process={process}",
+            self.action, self.reason, self.effective_mode, self.native_exclude,
+        )
     }
-    let is_global = router.get_mode() == SplitMode::Global;
-    let proc_info = match RESOLVER.resolve_process_by_port_once(src_port) {
-        Some(hit) => Some(hit),
-        None if !is_global => {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            RESOLVER.resolve_process_by_port_once(src_port)
-        }
-        None => None,
+}
+
+async fn resolve_tcp_action(src_port: u16, dest: SocketAddrV4) -> TcpRoute {
+    let Some(router) = ROUTER.get() else {
+        return TcpRoute {
+            action: RouteAction::Proxy,
+            reason: "router-uninitialized",
+            effective_mode: SplitMode::Global,
+            native_exclude: false,
+            owner: None,
+        };
     };
-    let (pid, name_bytes, name_len) = proc_info.unwrap_or((0, [0u8; 64], 0));
-    router.decide(pid, &name_bytes[..name_len], dst_ip)
+    let dst_ip = dest.ip().octets();
+    let mode = router.get_mode();
+    let bypassed = router.is_bypassed_ip(dst_ip);
+    let owner = if bypassed {
+        None
+    } else {
+        match RESOLVER.resolve_process_by_port_once(src_port) {
+            Some(hit) => Some(hit),
+            None if mode != SplitMode::Global => {
+                tokio::time::sleep(TCP_OWNER_RETRY_DELAY).await;
+                RESOLVER.retry_tcp_owner(src_port)
+            }
+            None => None,
+        }
+    };
+    let (action, reason) = if bypassed {
+        (RouteAction::Direct, "bypass-ip")
+    } else {
+        let (pid, name) = owner.as_ref().map_or((0, &[][..]), |(pid, name, len)| {
+            (*pid, &name[..*len])
+        });
+        router.decide_with_reason(pid, name, dst_ip)
+    };
+    TcpRoute {
+        action, reason, owner,
+        effective_mode: router.get_mode(),
+        native_exclude: router.native_exclusions(),
+    }
 }
 
 #[inline(never)]
@@ -78,7 +119,12 @@ fn start_tcp_redirect_router_inner(
                 ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
                 let session_info = SESSIONS.load(src_port);
                 if let Some((dst_ip, dst_port)) = session_info {
-                    let action = resolve_tcp_action(src_port, dst_ip).await;
+                    let dest = SocketAddrV4::new(Ipv4Addr::from(dst_ip), dst_port);
+                    let mut route = resolve_tcp_action(src_port, dest).await;
+                    let action = route.action;
+                    if OPTIONS.is_enabled(OPT_TRACE_TCP_ROUTES) {
+                        push_log(LOG_INFO, format!("TCP src_port={src_port} dst={dest} {route}"));
+                    }
 
                     let (parsed_socks, phys_idx, phys_lan_ip) = if use_live {
                         let cfg = live_config();
@@ -87,7 +133,7 @@ fn start_tcp_redirect_router_inner(
                         (fixed_socks, fixed_idx, fixed_lan_ip)
                     };
 
-                    match action {
+                    let dial = match action {
                         RouteAction::Proxy => {
                             let detected_domain = if dst_port == 443 && OPTIONS.is_enabled(OPT_SNI_SNIFF) {
                                 peek_sni_domain(&client_conn).await
@@ -100,22 +146,45 @@ fn start_tcp_redirect_router_inner(
                             } else {
                                 dial_socks5_tcp(parsed_socks, dst_ip, dst_port, phys_idx, phys_lan_ip).await
                             };
-                            if let Ok(up) = upstream {
-                                let _ = relay_tcp_counted(client_conn, up, &PROXY_BYTES).await;
-                            } else {
-                                DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
-                            }
+                            Some((upstream, &PROXY_BYTES))
                         }
                         RouteAction::Direct => {
-                            let addr = SocketAddr::from((dst_ip, dst_port));
-                            if let Ok(up) = dial_direct_tcp(addr, phys_idx, phys_lan_ip).await {
-                                let _ = relay_tcp_counted(client_conn, up, &DIRECT_BYTES).await;
-                            }
+                            Some((dial_direct_tcp(dest.into(), phys_idx, phys_lan_ip).await, &DIRECT_BYTES))
                         }
                         RouteAction::Drop => {
                             DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
+                            None
                         }
                     };
+                    if let Some((upstream, counter)) = dial {
+                        match upstream {
+                            Ok(upstream) => {
+                                let trace = OPTIONS.is_enabled(OPT_TRACE_TCP_ROUTES);
+                                if trace && action == RouteAction::Direct {
+                                    if let Ok(local) = upstream.local_addr() {
+                                        push_log(LOG_INFO, format!("TCP src_port={src_port} route=Direct connected if_index={phys_idx} local={local}"));
+                                    }
+                                }
+                                if let Err(error) = relay_tcp_counted(client_conn, upstream, counter).await {
+                                    if trace {
+                                        push_log(LOG_WARN, format!("TCP src_port={src_port} route={action:?} relay failed: {error}"));
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
+                                if route.reason == "bypass-ip" && route.owner.is_none() {
+                                    route.owner = RESOLVER.resolve_process_by_port_once(src_port);
+                                }
+                                push_log(LOG_WARN, format!("TCP src_port={src_port} dst={dest} {route} dial failed on if_index={phys_idx}: {error}"));
+                            }
+                        }
+                    }
+                } else {
+                    DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
+                    if OPTIONS.is_enabled(OPT_TRACE_TCP_ROUTES) {
+                        push_log(LOG_WARN, format!("TCP src_port={src_port} has no redirect mapping"));
+                    }
                 }
                 ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
             });

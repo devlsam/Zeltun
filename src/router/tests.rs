@@ -1,4 +1,59 @@
 use super::*;
+
+#[test]
+fn hybrid_paths_match_the_executable_path_and_names_match_case_insensitively() {
+    let rules = UserspaceRules::from_hybrid_csv(
+        SplitMode::Exclude,
+        r"C:\Program Files\Discord\Discord.exe, c:/program files/discord/DISCORD.EXE, Élan.exe, éLAN.EXE, ",
+    );
+    assert_eq!(rules.len(), 2);
+    assert!(rules.matches_app("élan.exe".as_bytes(), || panic!("Name matches need no path lookup")));
+    assert!(rules.matches_app(b"discord.exe", || Some(r"\\?\C:\Program Files\Discord\DISCORD.exe".into())));
+    assert!(!rules.matches_app(b"discord.exe", || Some(r"C:\Tools\Discord.exe".into())));
+    assert!(!rules.matches_app(b"discord.exe", || None));
+}
+
+#[test]
+fn hybrid_policy_keeps_three_modes_and_only_publishes_successful_updates() {
+    let router = SplitRouter::new(SplitMode::Global, &[]);
+    let dst = [8, 8, 4, 4];
+    let apps = "Discord.exe";
+    for (mode, native, matched, other) in [
+        (SplitMode::Global, true, RouteAction::Proxy, RouteAction::Proxy),
+        (SplitMode::Exclude, true, RouteAction::Direct, RouteAction::Proxy),
+        (SplitMode::Include, false, RouteAction::Proxy, RouteAction::Direct),
+        (SplitMode::Exclude, false, RouteAction::Direct, RouteAction::Proxy),
+    ] {
+        let rules = UserspaceRules::from_hybrid_csv(mode, apps);
+        router.replace_app_policy(rules.clone(), native, false, || Ok(())).unwrap();
+        assert_eq!(router.get_mode(), mode);
+        assert_eq!(router.native_exclusions(), native);
+        assert_eq!(router.decide(0, b"discord.exe", dst), matched);
+        assert_eq!(router.decide(0, b"browser.exe", dst), other);
+        let version = router.rule_version();
+        router.replace_app_policy(rules, native, false, || Ok(())).unwrap();
+        assert_eq!(router.rule_version(), version);
+        let failure = router.replace_app_policy(UserspaceRules::from_hybrid_csv(SplitMode::Global, ""), false, false, || {
+            Err("driver rejected configuration".into())
+        });
+        assert!(failure.is_err());
+        assert_eq!(router.rule_version(), version);
+        assert_eq!(router.native_exclusions(), native);
+        assert_eq!(router.decide(0, b"browser.exe", dst), other);
+    }
+}
+
+#[test]
+fn native_exclusions_leave_only_the_legacy_built_in_bypasses() {
+    let router = SplitRouter::new(SplitMode::Exclude, &["chrome.exe"]);
+    let target = [203, 0, 113, 10];
+    assert_eq!(router.decide_with_reason(12345, b"chrome.exe", target), (RouteAction::Direct, "excluded-app"));
+    router.set_native_exclusions(true);
+    assert_eq!(router.decide(12345, b"chrome.exe", target), RouteAction::Proxy);
+    assert_eq!(router.decide_with_reason(12345, b"xray.exe", target), (RouteAction::Direct, "proxy-executable"));
+    router.set_native_exclusions(false);
+    assert_eq!(router.decide(12345, b"chrome.exe", target), RouteAction::Direct);
+}
 use crate::config::{OPTIONS, OPT_BYPASS_LAN};
 use crate::packet::{calc_ipv4_checksum, calc_tcp_checksum, rewrite_inbound_tcp, rewrite_outbound_tcp};
 

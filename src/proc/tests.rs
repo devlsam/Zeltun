@@ -3,6 +3,19 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
 
 #[test]
+fn owner_retry_checks_windows_after_a_recent_miss() {
+    let resolver = ProcessResolver::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    resolver.last_tcp_miss_ms.store(resolver.now_millis(), Ordering::Release);
+    assert_eq!(
+        resolver.retry_tcp_owner(port).map(|(pid, _, _)| pid),
+        Some(std::process::id()),
+    );
+}
+
+#[test]
 fn test_phase2_process_resolver() {
     let resolver = ProcessResolver::new();
 

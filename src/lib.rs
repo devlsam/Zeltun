@@ -7,6 +7,8 @@ pub mod relay;
 pub mod dns;
 pub mod udp;
 pub mod ffi;
+mod wfp;
+mod ghost_lane;
 
 pub use driver::{detect_physical_adapter, PhysicalAdapterInfo, TunnelEngine, WintunAdapter, WintunSession};
 pub use ffi::{byptun_get_stats, byptun_set_options, byptun_set_rules, byptun_start, byptun_stop};

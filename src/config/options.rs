@@ -7,6 +7,7 @@ pub const OPT_BYPASS_LAN: u32 = 1 << 3; // 8
 pub const OPT_GAMING_QOS: u32 = 1 << 4; // 16
 pub const OPT_CLEAN_DNS: u32 = 1 << 5;  // 32
 pub const OPT_STRICT_ANTI_LEAK: u32 = 1 << 6; // 64
+pub const OPT_TRACE_TCP_ROUTES: u32 = 1 << 7; // 128
 
 pub const DEFAULT_OPTS: u32 = OPT_BLOCK_QUIC
     | OPT_BYPASS_LAN

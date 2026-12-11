@@ -5,6 +5,83 @@ use std::sync::Mutex;
 static FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
+fn ffi_boundary_converts_panic_to_an_error() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    assert_eq!(ffi_boundary(-6, || panic!("test FFI panic handling")), -6);
+    assert!(crate::config::get_last_error_str().contains("Unexpected internal panic"));
+    assert_eq!(ffi_boundary(-6, || 0), 0);
+}
+
+#[test]
+fn ghost_lane_start_validates_configuration_before_driver_io() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let null = std::ptr::null();
+    let socks = CString::new("127.0.0.1:0").unwrap();
+    assert_eq!(zeltun_start_ghost_lane(null, 0, 0, 255, null, 0), -1);
+    assert_eq!(zeltun_start_ghost_lane(null, 0, 0, 0, null, 2), -1);
+    assert_eq!(zeltun_start_ghost_lane(socks.as_ptr(), 0, 0, 0, null, 0), -1);
+    assert_eq!(zeltun_start_ghost_lane_exclude(null, 0, 0, null), -1);
+    assert_eq!(zeltun_start_mullvad(null, 0, 0, 2, null, 0), -1);
+    assert_eq!(zeltun_start_mullvad(null, 0, 0, 255, null, 0), -1);
+    assert!(crate::config::get_last_error_str().contains("Ghost Lane"));
+    assert!(!RUNNING.load(Ordering::Acquire));
+    assert!(ENGINE.lock().unwrap().is_none());
+}
+
+#[test]
+fn extended_rules_stage_and_reject_invalid_updates_without_mutation() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let null = std::ptr::null();
+    let apps = CString::new("Discord.exe, discord.EXE, ").unwrap();
+    let empty = CString::new("").unwrap();
+    let bad_utf8 = CString::new(vec![0xff]).unwrap();
+    let executable = CString::new(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+
+    assert_eq!(zeltun_set_split_rules_ex(2, apps.as_ptr(), executable.as_ptr()), 0);
+    assert_eq!(zeltun_set_split_rules_ex(1, null, executable.as_ptr()), -2);
+    assert_eq!(zeltun_set_split_rules_ex(99, null, null), -1);
+    assert_eq!(zeltun_set_split_rules_ex(0, bad_utf8.as_ptr(), null), -1);
+    assert_eq!(zeltun_start(null, 0, 0), -1);
+    assert!(crate::config::get_last_error_str().contains("Staged Ghost Lane"));
+    {
+        let transition = ENGINE_TRANSITION.lock().unwrap();
+        let staged = transition.as_ref().unwrap();
+        assert_eq!(staged.userspace.len(), 1);
+        assert_eq!(staged.ghost_paths.len(), 1);
+        assert_eq!(zeltun_set_split_rules_ex(0, null, null), -5);
+    }
+
+    assert_eq!(zeltun_set_split_rules_ex(1, null, empty.as_ptr()), 0);
+    assert_eq!(zeltun_set_split_rules_ex(0, empty.as_ptr(), null), 0);
+    assert_eq!(zeltun_set_rules(0, null), 0);
+    assert!(ENGINE_TRANSITION.lock().unwrap().is_none());
+}
+
+#[test]
+fn ghost_lane_exclude_paths_are_validated_for_both_export_names() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let socks = CString::new("127.0.0.1:10808").unwrap();
+    let app = CString::new("chrome.exe").unwrap();
+    assert_eq!(zeltun_start_ghost_lane_exclude(socks.as_ptr(), 0, 0, app.as_ptr()), -1);
+    assert!(crate::config::get_last_error_str().contains("absolute executable path"));
+    assert_eq!(zeltun_start_mullvad_exclude(socks.as_ptr(), 0, 0, app.as_ptr()), -1);
+    assert!(!RUNNING.load(Ordering::Acquire));
+    assert!(ENGINE.lock().unwrap().is_none());
+    assert!(crate::config::get_last_error_str().contains("absolute executable path"));
+}
+
+#[test]
+fn malformed_wfp_request_does_not_start_an_engine() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let socks = CString::new("127.0.0.1:10808").unwrap();
+    let app = CString::new("chrome.exe").unwrap();
+    assert_eq!(zeltun_start_wfp_tcp(socks.as_ptr(), app.as_ptr()), -1);
+    assert!(!RUNNING.load(Ordering::Acquire));
+    assert!(WFP_ENGINE.lock().unwrap().is_none());
+    assert!(crate::config::get_last_error_str().contains("absolute path"));
+}
+
+#[test]
 fn test_phase5_ffi_lifecycle() {
     let _guard = FFI_TEST_LOCK.lock().unwrap();
     let socks_str = CString::new("127.0.0.1:10808").unwrap();
@@ -52,7 +129,18 @@ fn test_phase5_ffi_lifecycle() {
     assert_eq!(router.decide(1003, b"firefox.exe", [8, 8, 8, 8]), crate::router::RouteAction::Direct);
     assert_eq!(router.decide(1001, b"chrome.exe", [8, 8, 8, 8]), crate::router::RouteAction::Proxy);
 
+    let null = std::ptr::null();
+    let kernel_path = CString::new(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(zeltun_set_split_rules_ex(0, null, kernel_path.as_ptr()), -3);
+    assert_eq!(router.get_mode(), SplitMode::Exclude);
+    assert_eq!(zeltun_set_split_rules_ex(2, apps_include.as_ptr(), null), 0);
+    assert_eq!(router.decide(1001, b"chrome.exe", [8, 8, 8, 8]), crate::router::RouteAction::Direct);
+    let version = router.rule_version();
+    assert_eq!(zeltun_set_split_rules_ex(2, apps_include.as_ptr(), null), 0);
+    assert_eq!(router.rule_version(), version);
+
     // 5. Stop engine via FFI
+    assert_eq!(zeltun_cleanup_stale(std::ptr::null(), std::ptr::null()), -1);
     let stop_ret = byptun_stop();
     assert_eq!(stop_ret, 0);
     assert!(!RUNNING.load(Ordering::Acquire));

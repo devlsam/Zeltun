@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub(crate) const TCP_OWNER_RETRY_DELAY: Duration = Duration::from_millis(2);
+
 pub struct ProcessResolver {
     port_table: Box<[AtomicU64; PORT_COUNT]>,
     udp_port_table: Box<[AtomicU64; PORT_COUNT]>,
@@ -100,18 +102,31 @@ impl ProcessResolver {
 
     /// Resolves executable name and PID for an active local TCP port without blocking sleeps.
     pub fn resolve_process_by_port_once(&self, port: u16) -> Option<(u32, [u8; NAME_MAX_LEN], usize)> {
+        self.resolve_tcp_owner(port, false)
+    }
+
+    // A caller that waited for a specific new connection gets one fresh lookup
+    // even if an unrelated port recently missed the shared table.
+    pub(crate) fn retry_tcp_owner(&self, port: u16) -> Option<(u32, [u8; NAME_MAX_LEN], usize)> {
+        self.resolve_tcp_owner(port, true)
+    }
+
+    fn resolve_tcp_owner(&self, port: u16, retry: bool) -> Option<(u32, [u8; NAME_MAX_LEN], usize)> {
         let now_ms = self.now_u32_ms();
         if let Some(hit) = self.lookup_cached_port(&self.port_table, port, now_ms, 100) {
             return Some(hit);
         }
 
+        let last_fetch = self.last_table_fetch_ms.load(Ordering::Acquire);
         let mut buf = self.tcp_table_buf.lock().unwrap();
-        if let Some(hit) = self.lookup_cached_port(&self.port_table, port, now_ms, 100) {
+        if let Some(hit) = self.lookup_cached_port(&self.port_table, port, self.now_u32_ms(), 100) {
             return Some(hit);
         }
 
-        let now_i64 = self.now_millis();
-        if now_i64 - self.last_tcp_miss_ms.load(Ordering::Acquire) < 15 {
+        // A concurrent refresh already queried this port while we waited for the lock.
+        if last_fetch != self.last_table_fetch_ms.load(Ordering::Acquire)
+            || (!retry && self.now_millis() - self.last_tcp_miss_ms.load(Ordering::Acquire) < 15)
+        {
             return None;
         }
 
@@ -126,13 +141,13 @@ impl ProcessResolver {
         res
     }
 
-    /// Resolves executable name and PID for an active local TCP port, with one 2ms sync retry.
+    /// Resolves executable name and PID for an active local TCP port, with one delayed retry.
     pub fn resolve_process_by_port(&self, port: u16) -> Option<(u32, [u8; NAME_MAX_LEN], usize)> {
         if let Some(hit) = self.resolve_process_by_port_once(port) {
             return Some(hit);
         }
-        std::thread::sleep(Duration::from_millis(2));
-        self.resolve_process_by_port_once(port)
+        std::thread::sleep(TCP_OWNER_RETRY_DELAY);
+        self.retry_tcp_owner(port)
     }
 
     /// Resolves executable name and PID for an active local UDP port without sleeping.

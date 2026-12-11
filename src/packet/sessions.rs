@@ -39,6 +39,12 @@ impl NatSessionTable {
         (unpack_nat_session(raw), raw)
     }
 
+    pub(crate) fn clear(&self) {
+        for slot in &self.slots[..] {
+            slot.store(0, Ordering::Release);
+        }
+    }
+
     #[inline(always)]
     pub fn compare_and_clear(&self, port: u16, expected_raw: u64) -> bool {
         self.slots[port as usize]

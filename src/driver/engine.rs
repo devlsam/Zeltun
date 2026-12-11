@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::runtime::{Handle, Runtime};
 
 use super::adapter::*;
 use super::lifecycle::*;
@@ -11,7 +12,9 @@ use super::session::{WintunAdapter, WintunSession};
 use super::worker::start_packet_worker;
 use crate::config::{fmt_ipv4, live_config, push_log, set_last_error, LOG_INFO};
 use crate::dns::DnsResolver;
-use crate::ffi::{ROUTER, RUNNING};
+use crate::ffi::{ENGINE, ROUTER, RUNNING};
+use crate::ghost_lane::{ExecutablePaths, GhostLaneDriver};
+use crate::router::{SplitMode, SplitRouter, UserspaceRules};
 use crate::udp::UdpManager;
 
 pub struct TunnelEngine {
@@ -26,11 +29,11 @@ pub struct TunnelEngine {
     pub running: Arc<AtomicBool>,
     adapter: Option<WintunAdapter>,
     session: Option<Arc<WintunSession>>,
+    packet_worker: Option<std::thread::JoinHandle<()>>,
+    worker_runtime: Option<Runtime>,
     bypassed_routes: Arc<Mutex<Vec<[u8; 4]>>>,
+    ghost_lane: Option<GhostLaneDriver>,
 }
-
-unsafe impl Send for TunnelEngine {}
-unsafe impl Sync for TunnelEngine {}
 
 impl TunnelEngine {
     pub fn new(socks_addr: &str, phys_if_index: u32, ring_capacity: u32) -> Self {
@@ -50,25 +53,39 @@ impl TunnelEngine {
             running: Arc::new(AtomicBool::new(false)),
             adapter: None,
             session: None,
+            packet_worker: None,
+            worker_runtime: None,
             bypassed_routes: Arc::new(Mutex::new(Vec::new())),
+            ghost_lane: None,
         }
     }
 
+    pub(crate) fn with_ghost_lane(mut self, split: Option<GhostLaneDriver>) -> Self {
+        self.ghost_lane = split;
+        self
+    }
+
     pub fn start(&mut self) -> Result<(), String> {
+        self.start_with_rules(None, None)
+    }
+
+    pub(crate) fn start_with_rules(
+        &mut self,
+        initial_rules: Option<(SplitMode, &str)>,
+        hybrid_rules: Option<(UserspaceRules, bool)>,
+    ) -> Result<(), String> {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
 
         let cfg = live_config();
-        let rt = crate::ffi::RUNTIME.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap()
-        });
-
         let gw_str = fmt_ipv4(self.tun_gw);
         cleanup_stale_tun_state(&self.adapter_name, &gw_str);
 
         if let Some(r) = ROUTER.get() {
             r.set_tun_endpoints(self.tun_ip, self.tun_gw);
+            r.clear_bypassed_ips();
+            r.set_proxy_pid(0);
         }
 
         push_log(LOG_INFO, format!("Opening Wintun adapter '{}' ({})", self.adapter_name, fmt_ipv4(self.tun_ip)));
@@ -77,7 +94,10 @@ impl TunnelEngine {
             set_last_error(e)
         })?;
         let tun_if_index = adapter.if_index();
-        cfg.set_tun_if_index(tun_if_index);
+        let session = Arc::new(adapter.start_session(self.ring_capacity).map_err(|error| {
+            self.running.store(false, Ordering::Release);
+            set_last_error(error)
+        })?);
 
         if self.phys_if_index == 0 || is_virtual_adapter(self.phys_if_index) || self.phys_lan_ip == [0, 0, 0, 0] || self.phys_gateway.is_empty() {
             let phy = detect_physical_adapter();
@@ -101,65 +121,207 @@ impl TunnelEngine {
             if let Ok(l) = std::net::TcpListener::bind(&tun_bind) { std_listener = Some(l); break; }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let std_listener = match std_listener {
-            Some(l) => l,
-            None => std::net::TcpListener::bind("0.0.0.0:0").map_err(|e| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4).enable_all().build()
+            .map_err(|error| {
+                cleanup_stale_tun_state(&self.adapter_name, &gw_str);
                 self.running.store(false, Ordering::Release);
-                set_last_error(format!("Redirect listener bind error: {}", e))
-            })?,
+                format!("Start tunnel workers: {error}")
+            })?;
+        let listener = (|| {
+            let _guard = rt.enter();
+            let listener = match std_listener {
+                Some(listener) => listener,
+                None => std::net::TcpListener::bind("0.0.0.0:0")?,
+            };
+            listener.set_nonblocking(true)?;
+            let port = listener.local_addr()?.port();
+            Ok::<_, std::io::Error>((TcpListener::from_std(listener)?, port))
+        })();
+        let (listener, listen_port) = match listener {
+            Ok(listener) => listener,
+            Err(error) => {
+                shutdown_workers(rt);
+                cleanup_stale_tun_state(&self.adapter_name, &gw_str);
+                self.running.store(false, Ordering::Release);
+                return Err(format!("Redirect listener setup failed: {error}"));
+            }
         };
-        std_listener.set_nonblocking(true).unwrap();
-        let listen_port = std_listener.local_addr().unwrap().port();
 
+        if let Some(split) = self.ghost_lane.as_mut() {
+            let result = if find_interface_by_ip(self.phys_lan_ip) != Some(self.phys_if_index)
+                || self.phys_if_index == 0 || self.phys_if_index == tun_if_index
+                || is_virtual_adapter(self.phys_if_index)
+                || find_interface_by_ip(self.tun_ip) != Some(tun_if_index)
+            {
+                Err("Ghost Lane Exclude needs IPv4 addresses assigned to the physical and Wintun adapters".into())
+            } else {
+                split.engage(self.tun_ip, self.phys_lan_ip)
+            };
+            if let Err(error) = result {
+                drop(listener);
+                shutdown_workers(rt);
+                self.ghost_lane.take();
+                cleanup_stale_tun_state(&self.adapter_name, &gw_str);
+                self.running.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
+        if let Some((userspace, native)) = hybrid_rules {
+            if let Some(router) = ROUTER.get() {
+                router.replace_app_policy(userspace, native, false, || Ok(()))?;
+            }
+        } else if let Some((mode, apps)) = initial_rules {
+            if let Some(router) = ROUTER.get() {
+                let native_exclude = self.ghost_lane.is_some() && mode == SplitMode::Exclude;
+                let rules = UserspaceRules::from_csv(mode, if native_exclude { "" } else { apps });
+                router.replace_app_policy(rules, native_exclude, native_exclude, || Ok(()))?;
+                if native_exclude {
+                    push_log(LOG_INFO, "Ghost Lane native Exclude active for IPv4");
+                }
+            }
+        }
+        if self.ghost_lane.is_some() {
+            push_log(LOG_INFO, "Ghost Lane controller ready for live mode changes");
+        }
+
+        cfg.set_tun_if_index(tun_if_index);
         let init_socks_port = cfg.socks_addr().port();
         sync_bypass_routes(init_socks_port, &self.phys_gateway, self.phys_if_index, &self.bypassed_routes);
 
-        let session = Arc::new(adapter.start_session(self.ring_capacity).map_err(|e| {
-            self.running.store(false, Ordering::Release);
-            set_last_error(e)
-        })?);
         let dns_resolver = Arc::new(DnsResolver::new_live(rt.handle().clone()));
         let udp_manager = Arc::new(UdpManager::new_live(rt.handle().clone()));
+        crate::packet::SESSIONS.clear();
 
-        start_packet_worker(session.clone(), self.running.clone(), self.tun_ip, self.tun_gw, listen_port, dns_resolver, udp_manager);
+        self.packet_worker = Some(start_packet_worker(
+            session.clone(), self.running.clone(), self.tun_ip, self.tun_gw,
+            listen_port, dns_resolver, udp_manager,
+        ));
+        {
+            let _guard = rt.enter();
+            start_tcp_redirect_router_live(listener, self.running.clone());
+        }
 
-        let _guard = rt.enter();
-        let listener = TcpListener::from_std(std_listener).map_err(|e| set_last_error(format!("TcpListener error: {}", e)))?;
-        start_tcp_redirect_router_live(listener, self.running.clone());
-
-        install_two_halves_routes(tun_if_index, &gw_str);
+        self.session = Some(session);
+        self.adapter = Some(adapter);
+        self.worker_runtime = Some(rt);
+        if let Err(route_error) = try_install_two_halves_routes(tun_if_index, &gw_str) {
+            return match self.try_stop() {
+                Ok(()) => Err(route_error),
+                Err(cleanup_error) => Err(format!("{route_error}. Cleanup failed: {cleanup_error}")),
+            };
+        }
         run_quiet("ipconfig", &["/flushdns"]);
 
         let running_watcher = self.running.clone();
         let bypassed_routes_arc = self.bypassed_routes.clone();
-        rt.spawn(async move {
+        let watch_ghost_lane = self.ghost_lane.is_some();
+        self.worker_runtime.as_ref().unwrap().spawn(async move {
             while running_watcher.load(Ordering::Acquire) {
+                if watch_ghost_lane {
+                    if let Ok(mut lock) = ENGINE.try_lock() {
+                        if let Some(engine) = lock.as_mut().filter(|e| Arc::ptr_eq(&e.running, &running_watcher)) {
+                            engine.poll_ghost_lane_interface();
+                        }
+                    }
+                }
                 let c = live_config();
-                let sp = c.socks_addr().port();
-                let gw = c.phys_gateway();
-                let idx = c.phys_if_index();
-                sync_bypass_routes(sp, &gw, idx, &bypassed_routes_arc);
+                sync_bypass_routes_if_running(
+                    c.socks_addr().port(), &c.phys_gateway(), c.phys_if_index(),
+                    &bypassed_routes_arc, Some(&running_watcher),
+                );
                 tokio::time::sleep(Duration::from_millis(2000)).await;
             }
         });
 
-        self.session = Some(session);
-        self.adapter = Some(adapter);
         RUNNING.store(true, Ordering::Release);
         push_log(LOG_INFO, format!("Zeltun active on '{}' (MTU={}, Ring={}MB)", self.adapter_name, cfg.mtu(), self.ring_capacity / (1024 * 1024)));
         Ok(())
     }
 
     pub fn update_physical_if(&mut self, if_idx: u32, gw: &str, lan_ip: [u8; 4]) {
+        if let Err(error) = self.try_update_physical_if(if_idx, gw, lan_ip) {
+            set_last_error(error);
+        }
+    }
+
+    pub(crate) fn try_update_physical_if(&mut self, if_idx: u32, gw: &str, lan_ip: [u8; 4]) -> Result<(), String> {
         let old_gw = self.phys_gateway.clone();
         let target_gw = if gw.is_empty() { old_gw.clone() } else { gw.to_string() };
         let target_idx = if if_idx > 0 { if_idx } else { self.phys_if_index };
-        let target_ip = if lan_ip != [0, 0, 0, 0] { lan_ip } else { self.phys_lan_ip };
+        let target_ip = if lan_ip != [0; 4] {
+            lan_ip
+        } else if self.ghost_lane.is_some() {
+            find_ip_by_interface(target_idx).ok_or("The new physical adapter has no usable IPv4 address")?
+        } else {
+            self.phys_lan_ip
+        };
+        if let Some(split) = self.ghost_lane.as_ref() {
+            if target_idx == 0 || target_idx == live_config().tun_if_index() || is_virtual_adapter(target_idx)
+                || find_interface_by_ip(target_ip) != Some(target_idx)
+            {
+                return Err("The requested IPv4 address does not belong to a physical adapter".into());
+            }
+            split.update_addresses(self.tun_ip, target_ip)?;
+        }
         live_config().set_physical_if(target_idx, Some(&target_gw), Some(target_ip));
         self.phys_if_index = target_idx;
         self.phys_gateway = target_gw.clone();
         self.phys_lan_ip = target_ip;
         migrate_bypass_routes(&old_gw, &target_gw, target_idx, &self.bypassed_routes);
+        Ok(())
+    }
+
+    fn poll_ghost_lane_interface(&mut self) {
+        if find_interface_by_ip(self.phys_lan_ip) == Some(self.phys_if_index) {
+            return;
+        }
+        let result = match find_ip_by_interface(self.phys_if_index) {
+            Some(ip) => self.try_update_physical_if(self.phys_if_index, "", ip),
+            None => {
+                let physical = detect_physical_adapter();
+                if physical.if_index == 0 {
+                    return;
+                }
+                self.try_update_physical_if(physical.if_index, &physical.gateway, physical.lan_ip)
+            }
+        };
+        if let Err(error) = result {
+            eprintln!("[ZELTUN] Ghost Lane adapter refresh failed: {error}");
+        }
+    }
+
+    pub(crate) fn set_split_rules(&mut self, router: &SplitRouter, mode: SplitMode, apps: &str) -> Result<(), String> {
+        if let Some(split) = self.ghost_lane.as_mut() {
+            let native_only = mode == SplitMode::Exclude;
+            let paths = if native_only {
+                GhostLaneDriver::resolve_paths(apps)?
+            } else {
+                ExecutablePaths::default()
+            };
+            let rules = UserspaceRules::from_csv(mode, if native_only { "" } else { apps });
+            return router.replace_app_policy(rules, native_only, native_only, || split.replace_paths(paths));
+        }
+        router.set_rules(mode, apps);
+        Ok(())
+    }
+
+    pub(crate) fn has_ghost_lane(&self) -> bool {
+        self.ghost_lane.is_some()
+    }
+
+    pub(crate) fn set_hybrid_rules(
+        &mut self,
+        router: &SplitRouter,
+        userspace: UserspaceRules,
+        paths: ExecutablePaths,
+    ) -> Result<(), String> {
+        router.replace_app_policy(userspace, !paths.is_empty(), false, || {
+            if let Some(split) = self.ghost_lane.as_mut() {
+                split.replace_paths(paths)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn add_bypass_ip_runtime(&self, ip: [u8; 4]) {
@@ -182,16 +344,119 @@ impl TunnelEngine {
     }
 
     pub fn stop(&mut self) {
-        if !self.running.swap(false, Ordering::SeqCst) { return; }
+        if let Err(error) = self.try_stop() {
+            set_last_error(error);
+        }
+    }
+
+    pub(crate) fn try_stop(&mut self) -> Result<(), String> {
+        if !self.running.swap(false, Ordering::SeqCst) { return Ok(()); }
+        if let Some(worker) = self.packet_worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(runtime) = self.worker_runtime.take() {
+            shutdown_workers(runtime);
+        }
+        crate::ffi::ACTIVE_CONNS.store(0, Ordering::Release);
+        crate::ffi::ACTIVE_UDP.store(0, Ordering::Release);
         let gw_str = fmt_ipv4(self.tun_gw);
         cleanup_stale_tun_state(&self.adapter_name, &gw_str);
+        let native_result = self.ghost_lane.take().map_or(Ok(()), |mut split| {
+            let result = split.shutdown();
+            if let Some(router) = ROUTER.get() {
+                router.set_native_exclusions(false);
+            }
+            result
+        });
         if let Ok(mut g) = self.bypassed_routes.lock() {
             for b_ip in g.drain(..) { remove_bypass_route(&fmt_ipv4(b_ip), &self.phys_gateway); }
         }
+        if let Some(router) = ROUTER.get() {
+            router.clear_bypassed_ips();
+            router.set_proxy_pid(0);
+        }
         live_config().set_tun_if_index(0);
-        self.session.take();
+        if let Some(session) = self.session.take() {
+            session.end_shared();
+        }
         if let Some(mut ad) = self.adapter.take() { ad.close(); }
         RUNNING.store(false, Ordering::Release);
         push_log(LOG_INFO, "Zeltun tunnel engine stopped.");
+        native_result
+    }
+}
+
+impl Drop for TunnelEngine {
+    fn drop(&mut self) {
+        if let Err(error) = self.try_stop() {
+            eprintln!("[ZELTUN] Closing the tunnel failed: {error}");
+        }
+    }
+}
+
+fn shutdown_workers(runtime: Runtime) {
+    let shutdown = move || runtime.shutdown_timeout(Duration::from_secs(3));
+    if Handle::try_current().is_ok() {
+        // Tokio cannot shut down a runtime from an async execution context.
+        let _ = std::thread::spawn(shutdown).join();
+    } else {
+        shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router::RouteAction;
+
+    #[test]
+    fn stopping_tunnel_runtime_releases_its_listener() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1).enable_all().build().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = {
+            let _guard = runtime.enter();
+            TcpListener::from_std(listener).unwrap()
+        };
+        runtime.spawn(async move { let _ = listener.accept().await; });
+        shutdown_workers(runtime);
+        assert!(std::net::TcpListener::bind(address).is_ok());
+    }
+
+    #[test]
+    fn ghost_lane_switches_between_native_exclude_and_userspace_modes() {
+        let router = SplitRouter::new(SplitMode::Global, &[]);
+        let dst = [8, 8, 8, 8];
+        let paths = r"C:\Program Files\Discord\discord.exe";
+        assert_eq!(router.decide(0, b"other.exe", dst), RouteAction::Proxy);
+
+        router.replace_app_policy(UserspaceRules::from_csv(SplitMode::Exclude, ""), true, true, || Ok(())).unwrap();
+        assert!(router.native_exclusions());
+        assert_eq!(router.decide(0, b"discord.exe", dst), RouteAction::Proxy);
+
+        let include = UserspaceRules::from_csv(SplitMode::Include, paths);
+        let error = router.replace_app_policy(include.clone(), false, false, || {
+            Err("clear rejected".into())
+        });
+        assert_eq!(error.unwrap_err(), "clear rejected");
+        assert!(router.native_exclusions());
+        assert_eq!(router.decide(0, b"other.exe", dst), RouteAction::Proxy);
+
+        router.replace_app_policy(include, false, false, || Ok(())).unwrap();
+        assert!(!router.native_exclusions());
+        assert_eq!(router.decide(0, b"discord.exe", dst), RouteAction::Proxy);
+        assert_eq!(router.decide(0, b"other.exe", dst), RouteAction::Direct);
+
+        let error = router.replace_app_policy(UserspaceRules::from_csv(SplitMode::Exclude, ""), true, true, || {
+            Err("exclusions rejected".into())
+        });
+        assert!(error.is_err());
+        assert!(!router.native_exclusions());
+        assert_eq!(router.decide(0, b"other.exe", dst), RouteAction::Direct);
+
+        router.replace_app_policy(UserspaceRules::from_csv(SplitMode::Global, ""), false, false, || Ok(())).unwrap();
+        assert_eq!(router.decide(0, b"other.exe", dst), RouteAction::Proxy);
     }
 }

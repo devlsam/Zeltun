@@ -1,7 +1,8 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use super::adapter::{assign_ip_to_adapter, CREATE_NO_WINDOW};
 use super::routes::*;
-use crate::config::{fmt_ipv4, live_config, push_log, LOG_INFO};
+use crate::config::{fmt_ipv4, live_config};
 use crate::ffi::ROUTER;
 use crate::proc::RESOLVER;
 use crate::router::is_private_ip;
@@ -33,6 +34,20 @@ pub fn sync_bypass_routes(
     phys_if: u32,
     bypassed: &Arc<Mutex<Vec<[u8; 4]>>>,
 ) {
+    sync_bypass_routes_if_running(socks_port, phys_gw, phys_if, bypassed, None);
+}
+
+pub(crate) fn sync_bypass_routes_if_running(
+    socks_port: u16,
+    phys_gw: &str,
+    phys_if: u32,
+    bypassed: &Arc<Mutex<Vec<[u8; 4]>>>,
+    running: Option<&AtomicBool>,
+) {
+    let Ok(mut installed) = bypassed.lock() else { return };
+    if running.is_some_and(|active| !active.load(Ordering::Acquire)) {
+        return;
+    }
     let mut targets: Vec<[u8; 4]> = live_config().custom_bypass_ips();
 
     if let Some((proxy_pid, _, _)) = RESOLVER.resolve_process_by_port(socks_port) {
@@ -57,10 +72,8 @@ pub fn sync_bypass_routes(
             if r.add_bypassed_ip(ip) {
                 let ip_s = fmt_ipv4(ip);
                 install_bypass_route(&ip_s, phys_gw, phys_if);
-                if let Ok(mut g) = bypassed.lock() {
-                    if !g.contains(&ip) {
-                        g.push(ip);
-                    }
+                if !installed.contains(&ip) {
+                    installed.push(ip);
                 }
             }
         }
@@ -76,7 +89,6 @@ pub fn migrate_bypass_routes(old_gw: &str, new_gw: &str, new_if: u32, bypassed: 
             install_bypass_route(&ip_s, new_gw, new_if);
         }
     }
-    push_log(LOG_INFO, format!("Migrated bypass routes: {} -> {} (if={})", old_gw, new_gw, new_if));
 }
 
 pub fn cleanup_stale_tun_state(adapter_name: &str, tun_gw: &str) {

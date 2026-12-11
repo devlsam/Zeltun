@@ -43,20 +43,29 @@ pub fn normalize_and_hash_app(app: &str) -> u64 {
     if trimmed.is_empty() {
         return 0;
     }
-    let mut lower = [0u8; 64];
-    let mut len = 0;
-    for &b in trimmed.as_bytes().iter().take(64) {
-        lower[len] = b.to_ascii_lowercase();
-        len += 1;
-    }
+    let mut lower = [0u8; crate::proc::NAME_MAX_LEN];
+    let (mut len, complete) = lowercase_name(trimmed.chars(), &mut lower);
 
     let is_exe = len >= 4 && &lower[len - 4..len] == b".exe";
-    if !is_exe && len + 4 <= 64 {
+    if complete && !is_exe && len + 4 <= lower.len() {
         lower[len..len + 4].copy_from_slice(b".exe");
         len += 4;
     }
 
     fnv1a_hash(&lower[..len])
+}
+
+pub(crate) fn lowercase_name(chars: impl Iterator<Item = char>, buffer: &mut [u8]) -> (usize, bool) {
+    let mut length = 0;
+    for ch in chars.flat_map(char::to_lowercase) {
+        let next = length + ch.len_utf8();
+        if next > buffer.len() {
+            return (length, false);
+        }
+        ch.encode_utf8(&mut buffer[length..next]);
+        length = next;
+    }
+    (length, true)
 }
 
 #[inline(always)]
