@@ -7,7 +7,8 @@ use crate::config::{
 use crate::driver::lifecycle::cleanup_stale_tun_state;
 
 use super::{
-    ACTIVE_CONNS, ACTIVE_UDP, DIRECT_BYTES, DROPPED_PKTS, PROXY_BYTES, RUNNING, RX_BYTES, TX_BYTES,
+    ffi_boundary, ACTIVE_CONNS, ACTIVE_UDP, DIRECT_BYTES, DROPPED_PKTS, PROXY_BYTES, RUNNING,
+    RX_BYTES, TX_BYTES,
 };
 
 #[repr(C)]
@@ -39,7 +40,7 @@ unsafe fn write_cstr_buf(s: &str, buf: *mut c_char, buf_len: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn zeltun_get_stats_ex(out: *mut ZeltunStatsEx) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         if out.is_null() { return -1; }
         let st = unsafe { &mut *out };
         st.struct_size = std::mem::size_of::<ZeltunStatsEx>() as u32;
@@ -67,7 +68,7 @@ pub extern "C" fn zeltun_get_stats_ex(out: *mut ZeltunStatsEx) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn zeltun_cleanup_stale(adapter_name: *const c_char, tun_gw: *const c_char) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         let Ok(_transition) = super::ENGINE_TRANSITION.try_lock() else {
             crate::config::logbuf::set_transition_error();
             return -1;
@@ -85,7 +86,7 @@ pub extern "C" fn zeltun_cleanup_stale(adapter_name: *const c_char, tun_gw: *con
 
 #[no_mangle]
 pub extern "C" fn zeltun_set_log_callback(cb: Option<ZeltunLogCallback>) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         set_log_callback(cb);
         0
     })
@@ -93,7 +94,7 @@ pub extern "C" fn zeltun_set_log_callback(cb: Option<ZeltunLogCallback>) -> i32 
 
 #[no_mangle]
 pub extern "C" fn zeltun_poll_log(buf: *mut c_char, buf_len: u32, out_level: *mut u8) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         let Some((lvl, msg)) = poll_log_entry() else { return 0; };
         if !out_level.is_null() { unsafe { *out_level = lvl }; }
         unsafe { write_cstr_buf(&msg, buf, buf_len) }
@@ -102,9 +103,8 @@ pub extern "C" fn zeltun_poll_log(buf: *mut c_char, buf_len: u32, out_level: *mu
 
 #[no_mangle]
 pub extern "C" fn zeltun_get_last_error(buf: *mut c_char, buf_len: u32) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         let err = get_last_error_str();
         unsafe { write_cstr_buf(&err, buf, buf_len) }
     })
 }
-

@@ -74,7 +74,7 @@ pub fn rewrite_outbound_tcp(
         return false;
     }
     let ihl = ((pkt[0] & 0x0f) * 4) as usize;
-    if pkt.len() < ihl + 20 {
+    if ihl < 20 || pkt.len() < ihl + 20 {
         return false;
     }
 
@@ -87,8 +87,15 @@ pub fn rewrite_outbound_tcp(
         return false;
     }
 
-    // 1. Record session mapping in Lock-Free SESSIONS array
-    SESSIONS.store(src_port, dst_ip, dst_port);
+    // 1. Record session mapping in Lock-Free SESSIONS array.
+    // Only a bare SYN (new connection) replaces an existing entry on the same ephemeral port.
+    let tcp_flags = pkt[ihl + 13];
+    let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+    if is_syn {
+        SESSIONS.store(src_port, dst_ip, dst_port);
+    } else {
+        SESSIONS.store_if_empty(src_port, dst_ip, dst_port);
+    }
 
     // 2. Compute incremental checksum updates via RFC 1624
     let old_ip_csum = u16::from_be_bytes([pkt[10], pkt[11]]);
@@ -132,7 +139,7 @@ pub fn rewrite_inbound_tcp(
         return false;
     }
     let ihl = ((pkt[0] & 0x0f) * 4) as usize;
-    if pkt.len() < ihl + 20 {
+    if ihl < 20 || pkt.len() < ihl + 20 {
         return false;
     }
 

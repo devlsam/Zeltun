@@ -46,6 +46,16 @@ pub struct DirectUdpSession {
     socket: Arc<UdpSocket>,
 }
 
+fn record_udp_direct_ip(dst_ip: [u8; 4]) {
+    let ip = std::net::Ipv4Addr::from(dst_ip);
+    if !ip.is_loopback()
+        && !ip.is_unspecified()
+        && std::net::IpAddr::V4(ip) != crate::config::live_config().socks_addr().ip()
+    {
+        crate::relay::record_direct_dialed_ip(dst_ip);
+    }
+}
+
 impl DirectUdpSession {
     pub fn new(phys_if_index: u32, lan_ip: [u8; 4]) -> std::io::Result<Self> {
         let sock = socket2::Socket::new(
@@ -60,6 +70,12 @@ impl DirectUdpSession {
         let _ = sock.set_recv_buffer_size(buf_size);
         let _ = sock.set_send_buffer_size(buf_size);
 
+        if phys_if_index == 0 && crate::config::live_config().tun_if_index() != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NetworkUnreachable,
+                "no physical adapter bound for direct socket",
+            ));
+        }
         bind_socket_to_if(sock.as_raw_socket() as _, phys_if_index, false)?;
         if lan_ip != [0, 0, 0, 0] {
             let local_ip = std::net::Ipv4Addr::from(lan_ip);
@@ -81,11 +97,13 @@ impl DirectUdpSession {
 
     #[inline]
     pub fn try_send_packet(&self, dst_ip: [u8; 4], dst_port: u16, payload: &[u8]) -> std::io::Result<usize> {
+        record_udp_direct_ip(dst_ip);
         let target = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::from(dst_ip)), dst_port);
         self.socket.try_send_to(payload, target)
     }
 
     pub async fn send_packet(&self, dst_ip: [u8; 4], dst_port: u16, payload: &[u8]) -> std::io::Result<()> {
+        record_udp_direct_ip(dst_ip);
         let target = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::from(dst_ip)), dst_port);
         self.socket.send_to(payload, target).await?;
         Ok(())

@@ -2,14 +2,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::session::WintunSession;
-use crate::config::{OPTIONS, OPT_BLOCK_QUIC, OPT_CLEAN_DNS, OPT_MSS_CLAMP};
+use crate::config::{OPTIONS, OPT_BLOCK_QUIC, OPT_CLEAN_DNS, OPT_MSS_CLAMP, OPT_STRICT_ANTI_LEAK};
 use crate::dns::DnsResolver;
-use crate::ffi::{RX_BYTES, TX_BYTES};
+use crate::ffi::{ROUTER, RX_BYTES, TX_BYTES};
 use crate::packet::{
     build_icmp_port_unreachable, calc_icmp_checksum, calc_ipv4_checksum, clamp_tcp_mss,
     rewrite_inbound_tcp, rewrite_outbound_tcp,
 };
+use crate::proc::RESOLVER;
+use crate::router::{RouteAction, SplitMode};
 use crate::udp::UdpManager;
+
+fn should_use_direct_dns(src_port: u16, dst_ip: [u8; 4]) -> bool {
+    if OPTIONS.is_enabled(OPT_STRICT_ANTI_LEAK) {
+        return false;
+    }
+    let Some(router) = ROUTER.get() else {
+        return false;
+    };
+    if router.get_mode() == SplitMode::Global {
+        return false;
+    }
+    let owner = RESOLVER
+        .resolve_udp_process_by_port(src_port)
+        .or_else(|| RESOLVER.retry_udp_owner(src_port));
+    let Some((pid, name, len)) = owner else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    let proc_name = &name[..len];
+    if proc_name == b"svchost.exe" || proc_name == b"system" {
+        return false;
+    }
+    router.decide_with_reason(pid, proc_name, dst_ip).0 == RouteAction::Direct
+}
 
 pub fn start_packet_worker(
     session: Arc<WintunSession>,
@@ -32,6 +60,9 @@ pub fn start_packet_worker(
 
                 if pkt_len >= 20 && (pkt[0] >> 4) == 4 {
                     let ihl = ((pkt[0] & 0x0f) * 4) as usize;
+                    if ihl < 20 || pkt_len < ihl {
+                        continue;
+                    }
                     let proto = pkt[9];
 
                     if proto == 6 && pkt_len >= ihl + 20 {
@@ -44,19 +75,15 @@ pub fn start_packet_worker(
                             if (pkt[ihl + 13] & 0x02) != 0 && OPTIONS.is_enabled(OPT_MSS_CLAMP) {
                                 clamp_tcp_mss(pkt, OPTIONS.get_mss());
                             }
-                            if rewrite_inbound_tcp(pkt, tun_ip, tun_gw, listen_port) {
-                                if packet.reinject() {
-                                    TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
-                                }
+                            if rewrite_inbound_tcp(pkt, tun_ip, tun_gw, listen_port) && packet.reinject() {
+                                TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
                             }
                         } else if src_ip == tun_ip && dst_ip != tun_ip && dst_ip != tun_gw {
                             if (pkt[ihl + 13] & 0x02) != 0 && OPTIONS.is_enabled(OPT_MSS_CLAMP) {
                                 clamp_tcp_mss(pkt, OPTIONS.get_mss());
                             }
-                            if rewrite_outbound_tcp(pkt, tun_ip, tun_gw, listen_port) {
-                                if packet.reinject() {
-                                    TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
-                                }
+                            if rewrite_outbound_tcp(pkt, tun_ip, tun_gw, listen_port) && packet.reinject() {
+                                TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed);
                             }
                         }
                     } else if proto == 17 && pkt_len >= ihl + 8 {
@@ -72,17 +99,21 @@ pub fn start_packet_worker(
                                 && payload.len() >= 64
                                 && (payload[0] & 0xc0) == 0xc0
                                 && OPTIONS.is_enabled(OPT_BLOCK_QUIC);
-                            if is_quic_long {
+                            if dst_port == 53 && OPTIONS.is_enabled(OPT_CLEAN_DNS) {
+                                dns_resolver.handle_and_respond_auto(
+                                    &session,
+                                    (src_ip, src_port),
+                                    (dst_ip, dst_port),
+                                    payload,
+                                    move || should_use_direct_dns(src_port, dst_ip),
+                                );
+                            } else if !udp_manager.handle_outbound(&session, src_port, dst_ip, dst_port, payload, is_quic_long) {
                                 let mut icmp_buf = [0u8; 64];
                                 if let Some(icmp_len) = build_icmp_port_unreachable(pkt, &mut icmp_buf) {
                                     if packet.inject_packet(&icmp_buf[..icmp_len]) {
                                         TX_BYTES.fetch_add(icmp_len as u64, Ordering::Relaxed);
                                     }
                                 }
-                            } else if dst_port == 53 && OPTIONS.is_enabled(OPT_CLEAN_DNS) {
-                                dns_resolver.handle_and_respond(&session, src_ip, dst_ip, src_port, dst_port, payload);
-                            } else {
-                                udp_manager.handle_outbound(&session, src_port, dst_ip, dst_port, payload);
                             }
                         }
                     } else if proto == 1 && pkt_len >= ihl + 8 && pkt[ihl] == 8 {

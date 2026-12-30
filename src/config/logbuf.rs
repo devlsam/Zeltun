@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, CString};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub type ZeltunLogCallback = extern "C" fn(level: u8, msg: *const c_char);
@@ -18,6 +19,7 @@ struct LogState {
 }
 
 static LOG_STATE: OnceLock<Mutex<LogState>> = OnceLock::new();
+static HOST_CONSUMING_LOGS: AtomicBool = AtomicBool::new(false);
 
 fn state() -> &'static Mutex<LogState> {
     LOG_STATE.get_or_init(|| {
@@ -32,13 +34,15 @@ fn state() -> &'static Mutex<LogState> {
 /// Records a structured engine log entry into the bounded ring buffer and optional C callback.
 pub fn push_log(level: u8, msg: impl Into<String>) {
     let text = msg.into();
-    match level {
-        LOG_ERROR => { let _ = writeln!(std::io::stderr(), "[ZELTUN ERR] {text}"); }
-        _ => { let _ = writeln!(std::io::stdout(), "[ZELTUN] {text}"); }
+    if !HOST_CONSUMING_LOGS.load(Ordering::Acquire) {
+        match level {
+            LOG_ERROR => { let _ = writeln!(std::io::stderr(), "[ZELTUN ERR] {text}"); }
+            _ => { let _ = writeln!(std::io::stdout(), "[ZELTUN] {text}"); }
+        }
     }
 
     let cb = {
-        let mut guard = state().lock().unwrap();
+        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         if level == LOG_ERROR {
             guard.last_error = text.clone();
         }
@@ -84,6 +88,7 @@ pub(crate) fn set_error_quiet(message: &str) {
 
 /// Pops the oldest buffered log entry for non-blocking host polling.
 pub fn poll_log_entry() -> Option<(u8, String)> {
+    HOST_CONSUMING_LOGS.store(true, Ordering::Release);
     state().lock().ok()?.queue.pop_front()
 }
 
@@ -97,6 +102,9 @@ pub fn get_last_error_str() -> String {
 
 /// Installs or clears an optional C-ABI log callback.
 pub fn set_log_callback(cb: Option<ZeltunLogCallback>) {
+    if cb.is_some() {
+        HOST_CONSUMING_LOGS.store(true, Ordering::Release);
+    }
     if let Ok(mut guard) = state().lock() {
         guard.callback = cb;
     }

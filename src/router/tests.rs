@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn hybrid_csv_supports_semicolons_and_commas() {
+    let rules = UserspaceRules::from_hybrid_csv(
+        SplitMode::Exclude,
+        "alpha.exe; beta.exe, gamma.exe\ndelta.exe",
+    );
+    assert_eq!(rules.len(), 4);
+    for app in [b"alpha.exe".as_slice(), b"beta.exe", b"gamma.exe", b"delta.exe"] {
+        assert!(rules.matches_app(app, || None));
+    }
+}
+
+#[test]
+fn userspace_child_processes_inherit_parent_split_decision() {
+    let dst = [8, 8, 8, 8];
+    let make_entry = |pid: u32, name: &[u8]| {
+        let mut buf = [0u8; crate::proc::NAME_MAX_LEN];
+        buf[..name.len()].copy_from_slice(name);
+        (pid, buf, name.len())
+    };
+
+    let exclude_router = SplitRouter::new(SplitMode::Exclude, &["launcher.exe"]);
+    assert_eq!(
+        exclude_router.decide_with_ancestors(200, b"helper.exe", dst, |_| vec![make_entry(100, b"launcher.exe")]),
+        (RouteAction::Direct, "excluded-child"),
+    );
+    assert_eq!(
+        exclude_router.decide_with_ancestors(201, b"helper.exe", dst, |_| vec![make_entry(101, b"other.exe")]),
+        (RouteAction::Proxy, "outside-exclude"),
+    );
+
+    let include_router = SplitRouter::new(SplitMode::Include, &["browser.exe"]);
+    assert_eq!(
+        include_router.decide_with_ancestors(300, b"gpu.exe", dst, |_| vec![make_entry(250, b"browser.exe")]),
+        (RouteAction::Proxy, "included-child"),
+    );
+    assert_eq!(
+        include_router.decide_with_ancestors(301, b"gpu.exe", dst, |_| vec![make_entry(251, b"other.exe")]),
+        (RouteAction::Direct, "outside-include"),
+    );
+}
+
+#[test]
 fn hybrid_paths_match_the_executable_path_and_names_match_case_insensitively() {
     let rules = UserspaceRules::from_hybrid_csv(
         SplitMode::Exclude,
@@ -107,7 +149,7 @@ fn test_phase3_split_decision() {
 
 #[test]
 fn test_lan_bypass_does_not_break_wintun_nat() {
-    OPTIONS.set_options(OPT_BYPASS_LAN, 1360);
+    OPTIONS.set_flag(OPT_BYPASS_LAN, true);
 
     // Wintun adapter configured on a 10.x.x.x network
     let tun_ip = [10, 0, 0, 2];
@@ -182,7 +224,7 @@ fn test_lan_bypass_does_not_break_wintun_nat() {
 
 #[test]
 fn test_split_path_normalization_and_anti_poisoning() {
-    OPTIONS.set_options(OPT_BYPASS_LAN, 1360);
+    OPTIONS.set_flag(OPT_BYPASS_LAN, true);
     let router = SplitRouter::new(
         SplitMode::Include,
         &[r#""C:\Users\gamer\AppData\Local\Discord\app-1.0\Discord.exe""#],

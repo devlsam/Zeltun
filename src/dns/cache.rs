@@ -15,7 +15,7 @@ pub struct InflightGuard {
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.map.lock().unwrap().remove(&self.key);
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
     }
 }
 
@@ -36,7 +36,7 @@ pub fn patch_txid(mut pkt: Vec<u8>, query: &[u8]) -> Vec<u8> {
 /// Shared DNS response cache and per-query in-flight coalescing registry.
 #[derive(Clone)]
 pub struct DnsCacheStore {
-    cache: CacheMap,
+    pub(super) cache: CacheMap,
     inflight: InflightMap,
 }
 
@@ -49,7 +49,7 @@ impl DnsCacheStore {
     }
 
     pub fn lookup(&self, q_key: &[u8], cur_epoch: u64, query: &[u8]) -> Option<Vec<u8>> {
-        let mut guard = self.cache.lock().unwrap();
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.0 != cur_epoch {
             guard.1.clear();
             guard.0 = cur_epoch;
@@ -71,17 +71,21 @@ impl DnsCacheStore {
             3 => 15, // NXDOMAIN
             _ => return, // Never cache SERVFAIL, REFUSED, FORMERR, etc.
         };
-        let mut guard = self.cache.lock().unwrap();
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.0 == cur_epoch {
-            if guard.1.len() > 1000 {
-                guard.1.clear();
+            let now = Instant::now();
+            if guard.1.len() >= 1000 {
+                guard.1.retain(|_, (_, exp)| *exp > now);
+                if guard.1.len() >= 1000 {
+                    guard.1.clear();
+                }
             }
-            guard.1.insert(q_key, (resp.to_vec(), Instant::now() + Duration::from_secs(ttl_secs)));
+            guard.1.insert(q_key, (resp.to_vec(), now + Duration::from_secs(ttl_secs)));
         }
     }
 
     pub fn acquire_inflight(&self, cur_epoch: u64, q_key: &[u8]) -> InflightSlot {
-        let mut map = self.inflight.lock().unwrap();
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         let key = (cur_epoch, q_key.to_vec());
         if let Some(rx) = map.get(&key) {
             return InflightSlot::Waiter(rx.clone());

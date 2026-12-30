@@ -1,14 +1,20 @@
-pub mod detect {
-    pub use super::super::adapter_detect::*;
-}
-
 pub use super::adapter_detect::*;
 
+use std::sync::OnceLock;
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CreateUnicastIpAddressEntry, FreeMibTable, GetIfEntry2, GetUnicastIpAddressTable,
-    InitializeUnicastIpAddressEntry, MIB_IF_ROW2, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+    ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid,
+    CreateUnicastIpAddressEntry, GetIfEntry2, GetIpInterfaceEntry, InitializeIpInterfaceEntry,
+    InitializeUnicastIpAddressEntry, SetIpInterfaceEntry, DNS_INTERFACE_SETTINGS,
+    DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, MIB_IF_ROW2, MIB_IPINTERFACE_ROW,
+    MIB_UNICASTIPADDRESS_ROW,
 };
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::AF_INET;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -26,8 +32,8 @@ pub fn assign_ip_to_adapter(if_index: u32, ip: [u8; 4], prefix_len: u8) -> Resul
         let mut row: MIB_UNICASTIPADDRESS_ROW = std::mem::zeroed();
         InitializeUnicastIpAddressEntry(&mut row);
         row.InterfaceIndex = if_index;
-        row.Address.si_family = AF_INET as u16;
-        row.Address.Ipv4.sin_family = AF_INET as u16;
+        row.Address.si_family = AF_INET;
+        row.Address.Ipv4.sin_family = AF_INET;
         row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip);
         row.OnLinkPrefixLength = prefix_len;
         row.DadState = 4; // IpDadStatePreferred = 4
@@ -39,6 +45,103 @@ pub fn assign_ip_to_adapter(if_index: u32, ip: [u8; 4], prefix_len: u8) -> Resul
             Err(ret)
         }
     }
+}
+
+/// Sets IPv4 interface metric=1, disables DAD transmits, and applies MTU via Win32 IpHelper.
+pub fn configure_ipv4_interface(if_index: u32, mtu: u32) -> Result<(), u32> {
+    if if_index == 0 {
+        return Err(87); // ERROR_INVALID_PARAMETER
+    }
+    unsafe {
+        let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = AF_INET;
+        row.InterfaceIndex = if_index;
+        let get_ret = GetIpInterfaceEntry(&mut row);
+        if get_ret != 0 {
+            return Err(get_ret);
+        }
+        // Windows requires SitePrefixLength = 0 for IPv4 SetIpInterfaceEntry.
+        row.SitePrefixLength = 0;
+        row.UseAutomaticMetric = 0;
+        row.Metric = 1;
+        row.DadTransmits = 0;
+        if (576..=9000).contains(&mtu) {
+            row.NlMtu = mtu;
+        }
+        let set_ret = SetIpInterfaceEntry(&mut row);
+        if set_ret == 0 {
+            Ok(())
+        } else {
+            Err(set_ret)
+        }
+    }
+}
+
+type FnSetInterfaceDnsSettings =
+    unsafe extern "system" fn(interface: GUID, settings: *const DNS_INTERFACE_SETTINGS) -> u32;
+
+fn resolve_set_interface_dns_settings() -> Option<FnSetInterfaceDnsSettings> {
+    static FN: OnceLock<Option<FnSetInterfaceDnsSettings>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let dll_w: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
+        let mut module: HMODULE = GetModuleHandleW(dll_w.as_ptr());
+        if module.is_null() {
+            module = LoadLibraryExW(
+                dll_w.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+        }
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, c"SetInterfaceDnsSettings".as_ptr().cast())?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, FnSetInterfaceDnsSettings>(proc))
+    })
+}
+
+/// Applies static IPv4 DNS servers directly via `SetInterfaceDnsSettings` (Win10 2004+).
+/// Returns `false` if unsupported or on error so callers can fall back to `netsh`.
+pub fn set_adapter_dns_native(
+    if_index: u32,
+    adapter_name: &str,
+    primary_dns: &str,
+    secondary_dns: Option<&str>,
+) -> bool {
+    let Some(set_dns) = resolve_set_interface_dns_settings() else {
+        return false;
+    };
+    let mut luid = NET_LUID_LH { Value: 0 };
+    let luid_ok = unsafe {
+        if if_index > 0 && ConvertInterfaceIndexToLuid(if_index, &mut luid) == 0 {
+            true
+        } else if !adapter_name.is_empty() {
+            let alias_w: Vec<u16> = adapter_name.encode_utf16().chain([0]).collect();
+            ConvertInterfaceAliasToLuid(alias_w.as_ptr(), &mut luid) == 0
+        } else {
+            false
+        }
+    };
+    if !luid_ok {
+        return false;
+    }
+    let mut guid: GUID = unsafe { std::mem::zeroed() };
+    if unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) } != 0 {
+        return false;
+    }
+    let servers = match secondary_dns {
+        Some(sec) if !sec.is_empty() => format!("{primary_dns},{sec}"),
+        _ => primary_dns.to_string(),
+    };
+    let mut servers_w: Vec<u16> = servers.encode_utf16().chain([0]).collect();
+    let settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        Flags: DNS_SETTING_NAMESERVER as u64,
+        NameServer: servers_w.as_mut_ptr(),
+        ..unsafe { std::mem::zeroed() }
+    };
+    unsafe { set_dns(guid, &settings) == 0 }
 }
 
 pub fn is_virtual_adapter_name(name: &str) -> bool {
@@ -77,26 +180,6 @@ pub fn is_virtual_adapter(if_index: u32) -> bool {
     }
     if let Some((alias, desc)) = get_adapter_details(if_index) {
         return is_virtual_adapter_name(&alias) || is_virtual_adapter_name(&desc);
-    }
-    false
-}
-
-pub fn is_ip_assigned_to_system(target_ip: [u8; 4]) -> bool {
-    let mut table_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
-    let res = unsafe { GetUnicastIpAddressTable(AF_INET as u16, &mut table_ptr) };
-    if res == 0 && !table_ptr.is_null() {
-        let count = unsafe { (*table_ptr).NumEntries };
-        let entries = unsafe { std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count as usize) };
-        let mut found = false;
-        for entry in entries {
-            let addr_u32 = unsafe { entry.Address.Ipv4.sin_addr.S_un.S_addr };
-            if addr_u32.to_ne_bytes() == target_ip {
-                found = true;
-                break;
-            }
-        }
-        unsafe { FreeMibTable(table_ptr as *const _) };
-        return found;
     }
     false
 }

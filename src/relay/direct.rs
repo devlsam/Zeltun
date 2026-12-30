@@ -11,8 +11,7 @@ use windows_sys::Win32::Networking::WinSock::{
 pub const IP_UNICAST_IF: i32 = 31;
 pub const IPV6_UNICAST_IF: i32 = 31;
 
-const ZERO_U32: AtomicU32 = AtomicU32::new(0);
-static DIRECT_DIALED_IPS: [AtomicU32; 64] = [ZERO_U32; 64];
+static DIRECT_DIALED_IPS: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
 static DIRECT_DIAL_IDX: AtomicUsize = AtomicUsize::new(0);
 
 /// Records an IPv4 address dialed directly by this process so `sync_bypass_routes` won't mistake it for a proxy IP.
@@ -74,10 +73,20 @@ pub(crate) fn create_tcp_socket(
     sock.set_nonblocking(true)?;
     sock.set_nodelay(true)?;
     let _ = sock.set_reuse_address(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(10));
+    let _ = sock.set_tcp_keepalive(&keepalive);
     let _ = sock.set_recv_buffer_size(524288);
     let _ = sock.set_send_buffer_size(524288);
 
     if !dest_addr.ip().is_loopback() {
+        if if_index == 0 && crate::config::live_config().tun_if_index() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "no physical adapter bound for direct socket",
+            ));
+        }
         bind_socket_to_if(sock.as_raw_socket() as _, if_index, dest_addr.is_ipv6())?;
         if lan_ip != [0, 0, 0, 0] && dest_addr.is_ipv4() {
             let local_ip = std::net::Ipv4Addr::from(lan_ip);

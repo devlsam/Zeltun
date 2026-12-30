@@ -10,7 +10,7 @@ pub fn build_icmp_port_unreachable(orig_pkt: &[u8], out_buf: &mut [u8]) -> Optio
         return None;
     }
     let orig_ihl = ((orig_pkt[0] & 0x0f) * 4) as usize;
-    if orig_pkt.len() < orig_ihl + 8 {
+    if orig_ihl < 20 || orig_pkt.len() < orig_ihl + 8 {
         return None;
     }
 

@@ -91,6 +91,13 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
 }
 
 #[inline]
+fn is_dpi_poisoned_v4(ip: [u8; 4]) -> bool {
+    (ip[0] == 10 && ip[1] == 10 && ip[2] == 34)
+        || ip[0] == 0
+        || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
+}
+
+#[inline]
 fn is_poisoned_or_bogon_v4(ip: [u8; 4]) -> bool {
     ip[0] == 10
         || ip[0] == 0
@@ -98,6 +105,55 @@ fn is_poisoned_or_bogon_v4(ip: [u8; 4]) -> bool {
         || (ip[0] == 192 && ip[1] == 168)
         || (ip[0] == 172 && (16..=31).contains(&ip[1]))
         || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
+}
+
+fn response_has_bad_a_record(resp: &[u8], reject_ip: impl Fn([u8; 4]) -> bool) -> bool {
+    if resp.len() < 12 || (resp[2] & 0x80) == 0 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    if ancount == 0 {
+        return false;
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = match skip_dns_name(resp, pos) {
+            Some(next) if next + 4 <= resp.len() => next + 4,
+            _ => return false,
+        };
+    }
+    for _ in 0..ancount {
+        pos = match skip_dns_name(resp, pos) {
+            Some(next) if next + 10 <= resp.len() => next,
+            _ => return false,
+        };
+        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > resp.len() {
+            return false;
+        }
+        if rtype == 1 && rdlen == 4 && reject_ip([resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3]]) {
+            return true;
+        }
+        pos += rdlen;
+    }
+    false
+}
+
+/// Returns `true` if a DNS wire response contains any bogon or DPI-poisoned IPv4 A record (e.g. `10.10.34.x`).
+pub fn has_poisoned_dns_a_record(resp: &[u8]) -> bool {
+    response_has_bad_a_record(resp, is_poisoned_or_bogon_v4)
+}
+
+/// Checks DNS A records against DPI sinkholes for private/LAN resolvers and all bogons for public resolvers.
+pub fn has_poisoned_dns_a_record_for_resolver(resp: &[u8], resolver_ip: [u8; 4]) -> bool {
+    if crate::router::is_private_ip(resolver_ip) {
+        response_has_bad_a_record(resp, is_dpi_poisoned_v4)
+    } else {
+        response_has_bad_a_record(resp, is_poisoned_or_bogon_v4)
+    }
 }
 
 /// Validates a DNS wire response (`NOERROR`, `ANCOUNT > 0`, not truncated) and rejects bogon/DPI-poisoned A records.

@@ -16,6 +16,35 @@ fn owner_retry_checks_windows_after_a_recent_miss() {
 }
 
 #[test]
+fn tcp_owner_retry_ignores_concurrent_table_fetch() {
+    let resolver = ProcessResolver::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Simulate a concurrent refresh by advancing last_table_fetch_ms before retrying.
+    resolver.last_table_fetch_ms.store(resolver.now_millis(), Ordering::Release);
+    resolver.port_table[port as usize].store(0, Ordering::Release);
+    assert_eq!(
+        resolver.retry_tcp_owner(port).map(|(pid, _, _)| pid),
+        Some(std::process::id()),
+    );
+}
+
+#[test]
+fn udp_owner_retry_bypasses_recent_miss_cooldown() {
+    let resolver = ProcessResolver::new();
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+
+    resolver.last_udp_miss_ms.store(resolver.now_millis(), Ordering::Release);
+    assert_eq!(resolver.resolve_udp_process_by_port(port), None);
+    assert_eq!(
+        resolver.retry_udp_owner(port).map(|(pid, _, _)| pid),
+        Some(std::process::id()),
+    );
+}
+
+#[test]
 fn test_phase2_process_resolver() {
     let resolver = ProcessResolver::new();
 

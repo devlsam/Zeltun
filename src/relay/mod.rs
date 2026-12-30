@@ -21,6 +21,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
 /// Relays TCP streams bidirectionally without extra allocation on idle connections.
+#[cfg(test)]
 pub async fn relay_tcp(c1: TcpStream, c2: TcpStream) -> std::io::Result<()> {
     relay_tcp_inner(c1, c2, None, None).await
 }
@@ -61,8 +62,29 @@ async fn relay_tcp_inner(
         w1.shutdown().await
     };
 
-    // EOF closes only the corresponding write half. The peer may still send a response.
-    tokio::try_join!(task1, task2)?;
+    const HALF_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    // EOF closes only the corresponding write half. The peer may still send a response,
+    // bounded by HALF_CLOSE_TIMEOUT so silently dropped peers cannot leak tasks forever.
+    tokio::pin!(task1);
+    tokio::pin!(task2);
+
+    tokio::select! {
+        res = &mut task1 => {
+            res?;
+            match tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut task2).await {
+                Ok(res) => res?,
+                Err(_) => return Ok(()),
+            }
+        }
+        res = &mut task2 => {
+            res?;
+            match tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut task1).await {
+                Ok(res) => res?,
+                Err(_) => return Ok(()),
+            }
+        }
+    }
     Ok(())
 }
 

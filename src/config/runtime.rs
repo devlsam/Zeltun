@@ -51,7 +51,7 @@ impl Default for LiveConfig {
         Self {
             adapter_name: RwLock::new("BYPTUN-CORE".to_string()),
             socks_addr: RwLock::new("127.0.0.1:10808".parse().unwrap()),
-            phys_gateway: RwLock::new("192.168.1.1".to_string()),
+            phys_gateway: RwLock::new(String::new()),
             custom_bypass_ips: RwLock::new(Vec::new()),
             tun_ip: AtomicU32::new(pack_ip([198, 19, 0, 2])),
             tun_gw: AtomicU32::new(pack_ip([198, 19, 0, 1])),
@@ -72,7 +72,7 @@ impl Default for LiveConfig {
 impl LiveConfig {
     pub fn set_adapter(&self, name: Option<&str>, tun_ip: Option<[u8; 4]>, tun_gw: Option<[u8; 4]>, mtu: u32) {
         if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
-            *self.adapter_name.write().unwrap() = n.trim().to_string();
+            *self.adapter_name.write().unwrap_or_else(|e| e.into_inner()) = n.trim().to_string();
         }
         if let Some(ip) = tun_ip {
             self.tun_ip.store(pack_ip(ip), Ordering::Release);
@@ -80,12 +80,12 @@ impl LiveConfig {
         if let Some(gw) = tun_gw {
             self.tun_gw.store(pack_ip(gw), Ordering::Release);
         }
-        if mtu >= 576 && mtu <= 9000 {
+        if (576..=9000).contains(&mtu) {
             self.mtu.store(mtu, Ordering::Release);
         }
     }
 
-    pub fn adapter_name(&self) -> String { self.adapter_name.read().unwrap().clone() }
+    pub fn adapter_name(&self) -> String { self.adapter_name.read().unwrap_or_else(|e| e.into_inner()).clone() }
     pub fn tun_ip(&self) -> [u8; 4] { unpack_ip(self.tun_ip.load(Ordering::Acquire)) }
     pub fn tun_gw(&self) -> [u8; 4] { unpack_ip(self.tun_gw.load(Ordering::Acquire)) }
     pub fn mtu(&self) -> u32 { self.mtu.load(Ordering::Acquire) }
@@ -118,8 +118,8 @@ impl LiveConfig {
         self.udp_timeout_ms.store((secs.clamp(10, 600) as u64) * 1000, Ordering::Release);
     }
     pub fn udp_timeout_ms(&self) -> u64 { self.udp_timeout_ms.load(Ordering::Acquire) }
-    pub fn set_socks_addr(&self, addr: SocketAddr) { *self.socks_addr.write().unwrap() = addr; }
-    pub fn socks_addr(&self) -> SocketAddr { *self.socks_addr.read().unwrap() }
+    pub fn set_socks_addr(&self, addr: SocketAddr) { *self.socks_addr.write().unwrap_or_else(|e| e.into_inner()) = addr; }
+    pub fn socks_addr(&self) -> SocketAddr { *self.socks_addr.read().unwrap_or_else(|e| e.into_inner()) }
 
     pub fn set_physical_if(&self, if_index: u32, gw: Option<&str>, lan_ip: Option<[u8; 4]>) {
         self.phys_if_index.store(if_index, Ordering::Release);
@@ -127,7 +127,7 @@ impl LiveConfig {
             self.phys_lan_ip.store(pack_ip(ip), Ordering::Release);
         }
         if let Some(g) = gw.filter(|s| !s.trim().is_empty()) {
-            *self.phys_gateway.write().unwrap() = g.trim().to_string();
+            *self.phys_gateway.write().unwrap_or_else(|e| e.into_inner()) = g.trim().to_string();
         }
     }
 
@@ -140,11 +140,11 @@ impl LiveConfig {
     }
 
     pub fn phys_gateway(&self) -> String {
-        self.phys_gateway.read().unwrap().clone()
+        self.phys_gateway.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn add_custom_bypass_ip(&self, ip: [u8; 4]) -> bool {
-        let mut guard = self.custom_bypass_ips.write().unwrap();
+        let mut guard = self.custom_bypass_ips.write().unwrap_or_else(|e| e.into_inner());
         if !guard.contains(&ip) {
             guard.push(ip);
             return true;
@@ -153,10 +153,10 @@ impl LiveConfig {
     }
 
     pub fn clear_custom_bypass_ips(&self) {
-        self.custom_bypass_ips.write().unwrap().clear();
+        self.custom_bypass_ips.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn custom_bypass_ips(&self) -> Vec<[u8; 4]> {
-        self.custom_bypass_ips.read().unwrap().clone()
+        self.custom_bypass_ips.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }

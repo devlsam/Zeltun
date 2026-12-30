@@ -9,10 +9,7 @@ async fn socks5_handshake(stream: &mut TcpStream) -> std::io::Result<()> {
     let mut auth_resp = [0u8; 2];
     stream.read_exact(&mut auth_resp).await?;
     if auth_resp[0] != 0x05 || auth_resp[1] != 0x00 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("SOCKS5 auth rejected: {:?}", auth_resp),
-        ));
+        return Err(std::io::Error::other(format!("SOCKS5 auth rejected: {:?}", auth_resp)));
     }
     Ok(())
 }
@@ -21,10 +18,7 @@ async fn drain_socks5_reply(stream: &mut TcpStream) -> std::io::Result<()> {
     let mut reply_hdr = [0u8; 4];
     stream.read_exact(&mut reply_hdr).await?;
     if reply_hdr[1] != 0x00 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("SOCKS5 connect failed with status: {}", reply_hdr[1]),
-        ));
+        return Err(std::io::Error::other(format!("SOCKS5 connect failed with status: {}", reply_hdr[1])));
     }
     match reply_hdr[3] {
         0x01 => {

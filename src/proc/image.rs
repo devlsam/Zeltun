@@ -1,12 +1,32 @@
+use std::fs::OpenOptions;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use super::cache::{NAME_MAX_LEN, PROC_CACHE_SETS, PROC_CACHE_WAYS, ProcCacheSlot};
+
+pub(crate) fn final_dos_path(path: &str) -> Option<String> {
+    let file = OpenOptions::new().access_mode(0).open(path).ok()?;
+    let mut buffer = vec![0u16; 32_768];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            VOLUME_NAME_DOS,
+        )
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buffer[..len]))
+}
 
 pub(crate) fn process_path(pid: u32) -> Option<String> {
     if pid == 0 {
@@ -51,7 +71,7 @@ pub fn get_process_image_internal(
 
     // 1. Fast read from 4-Way associative cache
     {
-        let cache = proc_cache.lock().unwrap();
+        let cache = proc_cache.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..PROC_CACHE_WAYS {
             let slot = &cache[set_idx][i];
             if slot.pid == pid && (now_sec.saturating_sub(slot.cached_secs)) < 30 {
@@ -75,18 +95,31 @@ pub fn get_process_image_internal(
 
     let mut path_buf = [0u16; 520];
     let mut path_size = path_buf.len() as u32;
+    let mut long_buf: Vec<u16>;
 
     let ret = unsafe {
         QueryFullProcessImageNameW(h_proc, 0, path_buf.as_mut_ptr(), &mut path_size)
     };
-    unsafe { CloseHandle(h_proc) };
-
-    if ret == 0 || path_size == 0 {
+    let full_path = if ret != 0 && path_size > 0 {
+        unsafe { CloseHandle(h_proc) };
+        &path_buf[..path_size as usize]
+    } else if unsafe { windows_sys::Win32::Foundation::GetLastError() } == ERROR_INSUFFICIENT_BUFFER {
+        long_buf = vec![0u16; 32_768];
+        let mut long_size = long_buf.len() as u32;
+        let ret_long = unsafe {
+            QueryFullProcessImageNameW(h_proc, 0, long_buf.as_mut_ptr(), &mut long_size)
+        };
+        unsafe { CloseHandle(h_proc) };
+        if ret_long == 0 || long_size == 0 {
+            return None;
+        }
+        &long_buf[..long_size as usize]
+    } else {
+        unsafe { CloseHandle(h_proc) };
         return None;
-    }
+    };
 
     // Match the same lowercase UTF-8 executable name used by split rules.
-    let full_path = &path_buf[..path_size as usize];
     let last_slash = full_path
         .iter()
         .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
@@ -109,7 +142,7 @@ pub fn get_process_image_internal(
 
     // 3. Write into 4-Way associative cache
     {
-        let mut cache = proc_cache.lock().unwrap();
+        let mut cache = proc_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut target_way = None;
         let mut oldest_way = 0;
         let mut oldest_secs = u32::MAX;

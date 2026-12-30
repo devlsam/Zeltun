@@ -10,8 +10,7 @@ pub use session::*;
 pub use socks5::*;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
@@ -24,33 +23,14 @@ use crate::router::RouteAction;
 
 pub struct UdpManager {
     sessions: Arc<RwLock<HashMap<u16, Arc<UdpNatEntry>>>>,
-    socks_addr: SocketAddr,
-    phys_if_index: u32,
-    lan_ip: [u8; 4],
-    tun_ip: [u8; 4],
-    use_live: bool,
     handle: tokio::runtime::Handle,
     start_time: Instant,
 }
 
 impl UdpManager {
-    pub fn new(socks_addr: SocketAddr, phys_if_index: u32, lan_ip: [u8; 4], tun_ip: [u8; 4], handle: tokio::runtime::Handle) -> Self {
-        Self::new_inner(socks_addr, phys_if_index, lan_ip, tun_ip, false, handle)
-    }
-
     pub fn new_live(handle: tokio::runtime::Handle) -> Self {
-        let cfg = live_config();
-        Self::new_inner(cfg.socks_addr(), cfg.phys_if_index(), cfg.phys_lan_ip(), cfg.tun_ip(), true, handle)
-    }
-
-    fn new_inner(socks_addr: SocketAddr, phys_if_index: u32, lan_ip: [u8; 4], tun_ip: [u8; 4], use_live: bool, handle: tokio::runtime::Handle) -> Self {
         let mgr = Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
-            socks_addr,
-            phys_if_index,
-            lan_ip,
-            tun_ip,
-            use_live,
             handle,
             start_time: Instant::now(),
         };
@@ -61,7 +41,7 @@ impl UdpManager {
             loop {
                 interval.tick().await;
                 let now_ms = elapsed_ms(start_time);
-                let idle_ms = if use_live { live_config().udp_timeout_ms() as i64 } else { 60_000 };
+                let idle_ms = live_config().udp_timeout_ms() as i64;
                 let mut to_remove = Vec::new();
                 if let Ok(g) = sessions_clean.read() {
                     for (&port, entry) in g.iter() {
@@ -79,7 +59,7 @@ impl UdpManager {
                                 g.remove(&p);
                             }
                         }
-                        if use_live { ACTIVE_UDP.store(g.len() as u32, Ordering::Release); }
+                        ACTIVE_UDP.store(g.len() as u32, Ordering::Release);
                     }
                 }
             }
@@ -87,14 +67,36 @@ impl UdpManager {
         mgr
     }
 
-    fn resolve_action(src_port: u16, dst_ip: [u8; 4]) -> (u32, RouteAction) {
-        let (pid, name_bytes, name_len) = RESOLVER.resolve_udp_process_by_port(src_port).unwrap_or((0, [0u8; 64], 0));
+    fn resolve_action(src_port: u16, dst_ip: [u8; 4], force_retry: bool) -> (u32, RouteAction) {
+        let non_global = ROUTER
+            .get()
+            .is_some_and(|r| r.get_mode() != crate::router::SplitMode::Global);
+        let owner = if force_retry {
+            RESOLVER.retry_udp_owner(src_port)
+        } else {
+            match RESOLVER.resolve_udp_process_by_port(src_port) {
+                Some(hit) => Some(hit),
+                None if non_global => RESOLVER.retry_udp_owner(src_port),
+                None => None,
+            }
+        };
+        let (pid, name_bytes, name_len) = owner.unwrap_or((0, [0u8; 64], 0));
         let action = ROUTER
             .get()
             .map_or(RouteAction::Proxy, |r| r.decide(pid, &name_bytes[..name_len], dst_ip));
         (pid, action)
     }
 
+    /// Closes all active UDP sessions so subsequent datagrams reopen sockets on the new network/SOCKS endpoint.
+    pub fn reset_all_sessions(&self) {
+        let mut g = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        for (_, entry) in g.drain() {
+            entry.close();
+        }
+        ACTIVE_UDP.store(0, Ordering::Release);
+    }
+
+    /// Handles an outbound UDP datagram. Returns `false` only when `is_quic_long` is true and the flow is not Direct.
     pub fn handle_outbound(
         &self,
         session_pkt: &Arc<WintunSession>,
@@ -102,7 +104,15 @@ impl UdpManager {
         dst_ip: [u8; 4],
         dst_port: u16,
         payload: &[u8],
-    ) {
+        is_quic_long: bool,
+    ) -> bool {
+        if is_quic_long
+            && ROUTER
+                .get()
+                .is_none_or(|r| r.get_mode() == crate::router::SplitMode::Global)
+        {
+            return false;
+        }
         let now_ms = elapsed_ms(self.start_time);
         let is_dns = dst_port == 53;
         let cur_ver = ROUTER.get().map_or(0, |r| r.rule_version());
@@ -118,31 +128,71 @@ impl UdpManager {
         if let Some(entry) = existing {
             let ev = entry.rule_ver.load(Ordering::Acquire);
             if (ev == cur_ver && ev != 0) || cur_ver == 0 {
-                entry.touch_and_send(now_ms, dst_ip, dst_port, payload);
-                return;
+                let retries_left = entry.owner_retries.load(Ordering::Acquire);
+                if retries_left > 0
+                    && now_ms.saturating_sub(entry.last_owner_check_ms.load(Ordering::Relaxed)) >= 50
+                {
+                    entry.last_owner_check_ms.store(now_ms, Ordering::Relaxed);
+                    entry.owner_retries.store(retries_left.saturating_sub(1), Ordering::Release);
+                    let (pid, new_action) = Self::resolve_action(src_port, dst_ip, true);
+                    if pid > 0 {
+                        entry.owner_retries.store(0, Ordering::Release);
+                    }
+                    if new_action == entry.action {
+                        if is_quic_long && entry.action != RouteAction::Direct {
+                            return false;
+                        }
+                        entry.touch_and_send(now_ms, dst_ip, dst_port, payload);
+                        return true;
+                    }
+                    entry.close();
+                    resolved = Some((pid, new_action));
+                } else {
+                    if is_quic_long && entry.action != RouteAction::Direct {
+                        return false;
+                    }
+                    entry.touch_and_send(now_ms, dst_ip, dst_port, payload);
+                    return true;
+                }
+            } else {
+                let (pid, new_action) = Self::resolve_action(src_port, dst_ip, false);
+                if new_action == entry.action {
+                    entry.rule_ver.store(cur_ver, Ordering::Release);
+                    if pid > 0 {
+                        entry.owner_retries.store(0, Ordering::Release);
+                    }
+                    if is_quic_long && entry.action != RouteAction::Direct {
+                        return false;
+                    }
+                    entry.touch_and_send(now_ms, dst_ip, dst_port, payload);
+                    return true;
+                }
+                entry.close();
+                resolved = Some((pid, new_action));
             }
-            let (pid, new_action) = Self::resolve_action(src_port, dst_ip);
-            if new_action == entry.action {
-                entry.rule_ver.store(cur_ver, Ordering::Release);
-                entry.touch_and_send(now_ms, dst_ip, dst_port, payload);
-                return;
-            }
-            entry.close();
-            resolved = Some((pid, new_action));
         }
 
-        let (_, action) = resolved.unwrap_or_else(|| Self::resolve_action(src_port, dst_ip));
+        let (pid, action) = resolved.unwrap_or_else(|| Self::resolve_action(src_port, dst_ip, false));
         if action == RouteAction::Drop {
             DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
-            return;
+            return true;
+        }
+        if is_quic_long && action != RouteAction::Direct {
+            return false;
         }
 
-        let (socks_addr, phys_if, lan_ip, tun_ip) = if self.use_live {
-            let cfg = live_config();
-            (cfg.socks_addr(), cfg.phys_if_index(), cfg.phys_lan_ip(), cfg.tun_ip())
-        } else {
-            (self.socks_addr, self.phys_if_index, self.lan_ip, self.tun_ip)
-        };
+        let non_global = ROUTER
+            .get()
+            .is_some_and(|r| r.get_mode() != crate::router::SplitMode::Global);
+        let initial_retries = if pid == 0 && non_global { 3 } else { 0 };
+
+        let cfg = live_config();
+        let (socks_addr, phys_if, lan_ip, tun_ip) = (
+            cfg.socks_addr(),
+            cfg.phys_if_index(),
+            cfg.phys_lan_ip(),
+            cfg.tun_ip(),
+        );
 
         let direct = if action == RouteAction::Direct {
             let _guard = self.handle.enter();
@@ -164,6 +214,8 @@ impl UdpManager {
             is_dns,
             action,
             rule_ver: AtomicU32::new(cur_ver),
+            owner_retries: AtomicU8::new(initial_retries),
+            last_owner_check_ms: AtomicI64::new(now_ms),
         });
 
         if let Ok(mut g) = self.sessions.write() {
@@ -175,9 +227,7 @@ impl UdpManager {
                 }
             }
             g.insert(src_port, entry.clone());
-            if self.use_live {
-                ACTIVE_UDP.store(g.len() as u32, Ordering::Release);
-            }
+            ACTIVE_UDP.store(g.len() as u32, Ordering::Release);
         }
 
         entry.send_outbound(dst_ip, dst_port, payload);
@@ -185,13 +235,16 @@ impl UdpManager {
             &self.handle,
             entry,
             rx,
-            socks_addr,
-            phys_if,
-            lan_ip,
-            tun_ip,
-            src_port,
-            session_pkt.clone(),
-            self.start_time,
+            UdpWorkerCtx {
+                socks_addr,
+                phys_if,
+                lan_ip,
+                tun_ip,
+                src_port,
+                session_pkt: session_pkt.clone(),
+                start_time: self.start_time,
+            },
         );
+        true
     }
 }

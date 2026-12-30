@@ -18,7 +18,7 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
 use protocol::*;
-use windows::Device;
+use windows::{Device, StopSignal};
 
 const CONTROL_TIMEOUT_MS: u32 = 5_000;
 const SUBLAYERS: [GUID; 2] = [
@@ -54,6 +54,7 @@ pub(crate) struct GhostLaneDriver {
     sublayers: Option<Sublayers>,
     must_reset: bool,
     stop_events: Arc<AtomicBool>,
+    stop_signal: Option<Arc<StopSignal>>,
     events: Option<JoinHandle<()>>,
 }
 
@@ -83,6 +84,7 @@ impl GhostLaneDriver {
             sublayers: None,
             must_reset: false,
             stop_events: Arc::new(AtomicBool::new(false)),
+            stop_signal: None,
             events: None,
         };
         let state = session.state()?;
@@ -209,19 +211,30 @@ impl GhostLaneDriver {
     fn start_events(&mut self) -> Result<(), String> {
         let device = self.device.clone();
         let stopped = self.stop_events.clone();
+        let signal = Arc::new(
+            StopSignal::new().map_err(|error| format!("Create Ghost Lane stop event: {error}"))?,
+        );
+        self.stop_signal = Some(signal.clone());
         let reader = thread::Builder::new().name("zeltun-ghost-lane-events".to_owned()).spawn(move || {
             let mut buffer = vec![0; 128 * 1024];
             while !stopped.load(Ordering::Acquire) {
-                match device.control(DEQUEUE_EVENT, &[], &mut buffer, 500) {
+                match device.control_interruptible(DEQUEUE_EVENT, &[], &mut buffer, 500, Some(signal.raw())) {
                     Ok(size) if size >= 16 => {
                         let event = u32::from_le_bytes(buffer[..4].try_into().unwrap());
                         if event & 0x8000_0000 != 0 {
-                            eprintln!("[ZELTUN] Ghost Lane split-tunnel driver reported an error event (0x{event:08x})");
+                            crate::config::push_log(
+                                crate::config::LOG_WARN,
+                                format!("Ghost Lane split-tunnel driver reported an error event (0x{event:08x})"),
+                            );
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
                     result => {
-                        eprintln!("[ZELTUN] Ghost Lane event reader stopped: {result:?}");
+                        crate::config::push_log(
+                            crate::config::LOG_WARN,
+                            format!("Ghost Lane event reader stopped: {result:?}"),
+                        );
                         break;
                     }
                 }
@@ -233,9 +246,13 @@ impl GhostLaneDriver {
 
     pub(crate) fn shutdown(&mut self) -> Result<(), String> {
         self.stop_events.store(true, Ordering::Release);
+        if let Some(signal) = &self.stop_signal {
+            signal.signal();
+        }
         if let Some(reader) = self.events.take() {
             let _ = reader.join();
         }
+        self.stop_signal.take();
         if !self.must_reset {
             return Ok(());
         }
@@ -290,7 +307,10 @@ fn update_configuration(
 impl Drop for GhostLaneDriver {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
-            eprintln!("[ZELTUN] Ghost Lane shutdown needs recovery: {error}");
+            crate::config::push_log(
+                crate::config::LOG_WARN,
+                format!("Ghost Lane shutdown needs recovery: {error}"),
+            );
         }
     }
 }

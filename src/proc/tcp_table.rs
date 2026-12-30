@@ -27,8 +27,12 @@ fn fetch_ip_table(buf: &mut Vec<u8>, is_tcp: bool, family: u32) -> bool {
         }
     };
     let mut res = call(buf, &mut size);
-    if res == ERROR_INSUFFICIENT_BUFFER as WIN32_ERROR {
-        buf.resize(size as usize, 0);
+    for _ in 0..3 {
+        if res != ERROR_INSUFFICIENT_BUFFER as WIN32_ERROR {
+            break;
+        }
+        buf.resize((size as usize).saturating_add(4096), 0);
+        size = buf.len() as u32;
         res = call(buf, &mut size);
     }
     res == 0 && buf.len() >= 4
@@ -47,7 +51,7 @@ fn store_port(table: &[AtomicU64; PORT_COUNT], port: u16, pid: u32, stamp: u64, 
     }
 }
 
-pub fn refresh_tcp_table_locked(port_table: &[AtomicU64; PORT_COUNT], buf: &mut Vec<u8>, now_ms: u32) {
+pub fn refresh_tcp_table_locked(port_table: &[AtomicU64; PORT_COUNT], buf: &mut Vec<u8>, now_ms: u32) -> bool {
     let stamp = (now_ms & 0x7fffffff) as u64;
 
     if fetch_ip_table(buf, true, AF_INET6_U32) {
@@ -85,15 +89,16 @@ pub fn refresh_tcp_table_locked(port_table: &[AtomicU64; PORT_COUNT], buf: &mut 
                 && state != TCP_STATE_TIME_WAIT
                 && state != TCP_STATE_DELETE_TCB
                 && remote_ip != tun_gw
-                && remote_ip != [198, 19, 0, 1]
             {
                 let port = u16::from_be_bytes([buf[off + 8], buf[off + 9]]);
-                let is_tun = local_ip == tun_ip || local_ip == [198, 19, 0, 2];
+                let is_tun = local_ip == tun_ip;
                 store_port(port_table, port, row_pid, stamp, is_tun);
             }
             off += ROW4;
         }
+        return true;
     }
+    false
 }
 
 pub fn refresh_udp_table_locked(udp_port_table: &[AtomicU64; PORT_COUNT], buf: &mut Vec<u8>, now_ms: u32) {
@@ -127,7 +132,7 @@ pub fn refresh_udp_table_locked(udp_port_table: &[AtomicU64; PORT_COUNT], buf: &
             let row_pid = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
             if row_pid > 0 {
                 let port = u16::from_be_bytes([buf[off + 4], buf[off + 5]]);
-                let is_tun = local_ip == tun_ip || local_ip == [198, 19, 0, 2] || local_ip == [0, 0, 0, 0];
+                let is_tun = local_ip == tun_ip || local_ip == [0, 0, 0, 0];
                 store_port(udp_port_table, port, row_pid, stamp, is_tun);
             }
             off += ROW4;
@@ -139,13 +144,15 @@ pub fn get_process_remote_ips_internal(
     port_table: &[AtomicU64; PORT_COUNT],
     table_buf: &Mutex<Vec<u8>>,
     pid: u32,
-    now_sec: u32,
+    now_ms: u32,
 ) -> Vec<[u8; 4]> {
     if pid == 0 {
         return Vec::new();
     }
-    let mut buf = table_buf.lock().unwrap();
-    refresh_tcp_table_locked(port_table, &mut buf, now_sec);
+    let mut buf = table_buf.lock().unwrap_or_else(|e| e.into_inner());
+    if !refresh_tcp_table_locked(port_table, &mut buf, now_ms) {
+        return Vec::new();
+    }
 
     if buf.len() < 4 {
         return Vec::new();

@@ -17,8 +17,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
-    PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, PROCESS_NAME_NATIVE,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
@@ -26,6 +27,24 @@ use windows_sys::Win32::System::IO::{
 
 use super::protocol::Process;
 use super::ExecutablePaths;
+
+pub(super) struct StopSignal(OwnedHandle);
+
+impl StopSignal {
+    pub(super) fn new() -> io::Result<Self> {
+        owned(unsafe { CreateEventW(null(), 1, 0, null()) }).map(Self)
+    }
+
+    pub(super) fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0.as_raw_handle());
+        }
+    }
+
+    pub(super) fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+}
 
 pub(super) struct Device(OwnedHandle);
 
@@ -55,6 +74,17 @@ impl Device {
         input: &[u8],
         output: &mut [u8],
         wait_ms: u32,
+    ) -> io::Result<usize> {
+        self.control_interruptible(code, input, output, wait_ms, None)
+    }
+
+    pub(super) fn control_interruptible(
+        &self,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+        wait_ms: u32,
+        cancel_event: Option<HANDLE>,
     ) -> io::Result<usize> {
         let input_len = u32::try_from(input.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
         let output_len = u32::try_from(output.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -88,13 +118,22 @@ impl Device {
             if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                 return Err(error);
             }
-            let wait = unsafe { WaitForSingleObject(event.as_raw_handle(), wait_ms) };
+            let wait = match cancel_event {
+                Some(cancel) => {
+                    let handles = [event.as_raw_handle(), cancel];
+                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) }
+                }
+                None => unsafe { WaitForSingleObject(event.as_raw_handle(), wait_ms) },
+            };
             if wait != WAIT_OBJECT_0 {
                 unsafe { CancelIoEx(device, &operation) };
             }
             // Cancellation is asynchronous. Keep the buffers, event and
             // OVERLAPPED alive until Windows completes or cancels the IOCTL.
             if unsafe { GetOverlappedResult(device, &operation, &mut transferred, 1) } == 0 {
+                if wait == WAIT_OBJECT_0 + 1 {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
                 if wait == WAIT_TIMEOUT {
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
@@ -248,4 +287,28 @@ pub(super) fn processes() -> io::Result<Vec<Process>> {
         }
     }
     Ok(processes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stop_signal_wakes_wait_immediately() {
+        let dummy = owned(unsafe { CreateEventW(null(), 1, 0, null()) }).unwrap();
+        let stop = Arc::new(StopSignal::new().unwrap());
+        let trigger = stop.clone();
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            trigger.signal();
+        });
+        let handles = [dummy.as_raw_handle(), stop.raw()];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 2_000) };
+        handle.join().unwrap();
+        assert_eq!(wait, WAIT_OBJECT_0 + 1);
+        assert!(start.elapsed() < Duration::from_millis(250));
+    }
 }

@@ -71,6 +71,24 @@ fn ghost_lane_exclude_paths_are_validated_for_both_export_names() {
 }
 
 #[test]
+fn ghost_lane_explicit_apps_are_not_masked_by_staged_rules() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let null = std::ptr::null();
+    let socks = CString::new("127.0.0.1:10808").unwrap();
+    let valid_exe = CString::new(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    let bad_app = CString::new("relative.exe").unwrap();
+
+    assert_eq!(zeltun_set_split_rules_ex(2, null, valid_exe.as_ptr()), 0);
+    assert_eq!(zeltun_start_ghost_lane_exclude(socks.as_ptr(), 0, 0, bad_app.as_ptr()), -1);
+    assert!(crate::config::get_last_error_str().contains("absolute executable path"));
+    assert!(!RUNNING.load(Ordering::Acquire));
+
+    // Clean staged rules so other tests start cleanly.
+    assert_eq!(zeltun_set_rules(0, null), 0);
+    assert!(ENGINE_TRANSITION.lock().unwrap().is_none());
+}
+
+#[test]
 fn malformed_wfp_request_does_not_start_an_engine() {
     let _guard = FFI_TEST_LOCK.lock().unwrap();
     let socks = CString::new("127.0.0.1:10808").unwrap();
@@ -197,6 +215,11 @@ fn test_zeltun_ffi_hooks_and_stats_layout() {
     let new_socks = CString::new("127.0.0.1:20808").unwrap();
     assert_eq!(zeltun_set_socks(new_socks.as_ptr()), 0);
     assert_eq!(cfg.socks_addr().to_string(), "127.0.0.1:20808");
+    let bad_socks_unspec = CString::new("0.0.0.0:10808").unwrap();
+    let bad_socks_zero_port = CString::new("127.0.0.1:0").unwrap();
+    assert_eq!(zeltun_set_socks(bad_socks_unspec.as_ptr()), -1);
+    assert_eq!(zeltun_set_socks(bad_socks_zero_port.as_ptr()), -1);
+    assert_eq!(cfg.socks_addr().to_string(), "127.0.0.1:20808");
 
     let srv_ip = CString::new("93.184.216.34").unwrap();
     assert_eq!(zeltun_add_bypass_ip(srv_ip.as_ptr()), 0);
@@ -272,4 +295,36 @@ fn test_strict_anti_leak_blocks_direct_dns_fallback() {
     let def_socks = CString::new("127.0.0.1:10808").unwrap();
     let _ = zeltun_set_socks(def_socks.as_ptr());
     OPTIONS.set_options(DEFAULT_OPTS, DEFAULT_TCP_MSS);
+}
+
+#[test]
+fn live_dns_does_not_suppress_aaaa_when_ipv6_block_is_disabled() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    use crate::config::{DEFAULT_OPTS, DEFAULT_TCP_MSS, OPTIONS};
+    use crate::dns::DnsResolver;
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let cfg = crate::config::live_config();
+        let prev_block = cfg.ipv6_block();
+        let prev_socks = cfg.socks_addr();
+
+        cfg.set_ipv6_block(false);
+        cfg.set_socks_addr("127.0.0.1:1".parse().unwrap());
+        OPTIONS.set_flag(crate::config::OPT_STRICT_ANTI_LEAK, true);
+
+        let resolver = DnsResolver::new_live(tokio::runtime::Handle::current());
+        let aaaa_query = [
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+            0x00, 0x1c, 0x00, 0x01, // QTYPE = AAAA (28)
+        ];
+        let resp = resolver.resolve_routed(&aaaa_query, false).await.unwrap();
+        // With ipv6_block=false and strict+dead SOCKS, AAAA must reach upstream and return SERVFAIL (2), not NODATA (0).
+        assert_eq!(resp[3] & 0x0f, 2);
+
+        cfg.set_ipv6_block(prev_block);
+        cfg.set_socks_addr(prev_socks);
+        OPTIONS.set_options(DEFAULT_OPTS, DEFAULT_TCP_MSS);
+    });
 }

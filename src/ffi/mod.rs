@@ -1,3 +1,5 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -54,11 +56,11 @@ fn runtime() -> &'static Runtime {
 }
 
 fn wfp_stats() -> Option<Arc<WfpStats>> {
-    WFP_ENGINE.lock().unwrap().as_ref().map(|engine| engine.stats.clone())
+    WFP_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|engine| engine.stats.clone())
 }
 
 #[no_mangle]
-pub extern "C" fn byptun_start(
+pub extern "C" fn zeltun_start(
     socks_addr: *const c_char,
     phys_if_index: u32,
     ring_capacity: u32,
@@ -92,7 +94,13 @@ fn start_wintun(
         return 0;
     }
 
-    let staged = transition.as_ref();
+    let has_explicit_ghost_apps = ghost_lane_rules
+        .is_some_and(|(_, apps)| !apps.split([';', '\n', '\r']).all(|p| p.trim().is_empty()));
+    let staged = if has_explicit_ghost_apps {
+        None
+    } else {
+        transition.as_ref()
+    };
     if ghost_lane_rules.is_none() && staged.is_some_and(|rules| !rules.ghost_paths.is_empty()) {
         crate::config::set_last_error("Staged Ghost Lane paths require zeltun_start_ghost_lane");
         return -1;
@@ -112,7 +120,6 @@ fn start_wintun(
             return -1;
         }
     };
-    RUNNING.store(true, Ordering::Release);
 
     let _ = ROUTER.get_or_init(|| Arc::new(SplitRouter::new(SplitMode::Global, &[])));
 
@@ -143,8 +150,9 @@ fn start_wintun(
         }
     }
 
-    let mut lock = ENGINE.lock().unwrap();
+    let mut lock = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     *lock = Some(engine);
+    RUNNING.store(true, Ordering::Release);
     let applied = transition.take();
     drop(lock);
     drop(transition);
@@ -176,7 +184,7 @@ pub extern "C" fn zeltun_start_wfp_tcp(socks_addr: *const c_char, app_paths: *co
         })();
         match result {
             Ok(engine) => {
-                *WFP_ENGINE.lock().unwrap() = Some(engine);
+                *WFP_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
                 RUNNING.store(true, Ordering::Release);
                 crate::config::clear_last_error();
                 crate::config::push_log(crate::config::LOG_INFO, "Zeltun WFP TCP active in Include mode");
@@ -191,7 +199,7 @@ pub extern "C" fn zeltun_start_wfp_tcp(socks_addr: *const c_char, app_paths: *co
 }
 
 #[no_mangle]
-pub extern "C" fn byptun_set_rules(mode: u8, apps_csv: *const c_char) -> i32 {
+pub extern "C" fn zeltun_set_rules(mode: u8, apps_csv: *const c_char) -> i32 {
     ffi_boundary(-1, || {
         let Ok(mut transition) = ENGINE_TRANSITION.try_lock() else {
             crate::config::logbuf::set_transition_error();
@@ -239,7 +247,7 @@ pub extern "C" fn byptun_set_rules(mode: u8, apps_csv: *const c_char) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn byptun_set_options(opt_flags: u32, tcp_mss: u16) -> i32 {
+pub extern "C" fn zeltun_set_options(opt_flags: u32, tcp_mss: u16) -> i32 {
     ffi_boundary(-1, || {
         if opt_flags & crate::config::OPT_STRICT_ANTI_LEAK != 0 && wfp_stats().is_some() {
             crate::config::set_last_error("Strict anti-leak mode requires Wintun");
@@ -251,7 +259,7 @@ pub extern "C" fn byptun_set_options(opt_flags: u32, tcp_mss: u16) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn byptun_get_stats(
+pub extern "C" fn zeltun_get_stats(
     out_rx_bytes: *mut u64,
     out_tx_bytes: *mut u64,
     out_active_conns: *mut u32,
@@ -275,20 +283,20 @@ pub extern "C" fn byptun_get_stats(
 }
 
 #[no_mangle]
-pub extern "C" fn byptun_stop() -> i32 {
+pub extern "C" fn zeltun_stop() -> i32 {
     ffi_boundary(-1, || {
         let Ok(_transition) = ENGINE_TRANSITION.try_lock() else {
             crate::config::logbuf::set_transition_error();
             return -1;
         };
-        let native = WFP_ENGINE.lock().unwrap().take();
+        let native = WFP_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(engine) = native {
             drop(engine);
             RUNNING.store(false, Ordering::Release);
             crate::config::push_log(crate::config::LOG_INFO, "Zeltun WFP TCP stopped");
             return 0;
         }
-        let engine = ENGINE.lock().unwrap().take();
+        let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
         let result = engine.map_or(Ok(()), |mut engine| engine.try_stop());
         RUNNING.store(false, Ordering::SeqCst);
         if let Err(error) = result {
@@ -300,35 +308,36 @@ pub extern "C" fn byptun_stop() -> i32 {
     })
 }
 
+// Legacy C-ABI aliases kept for backward compatibility.
 #[no_mangle]
-pub extern "C" fn zeltun_start(
+pub extern "C" fn byptun_start(
     socks_addr: *const c_char,
     phys_if_index: u32,
     ring_capacity: u32,
 ) -> i32 {
-    byptun_start(socks_addr, phys_if_index, ring_capacity)
+    zeltun_start(socks_addr, phys_if_index, ring_capacity)
 }
 
 #[no_mangle]
-pub extern "C" fn zeltun_set_rules(mode: u8, apps_csv: *const c_char) -> i32 {
-    byptun_set_rules(mode, apps_csv)
+pub extern "C" fn byptun_set_rules(mode: u8, apps_csv: *const c_char) -> i32 {
+    zeltun_set_rules(mode, apps_csv)
 }
 
 #[no_mangle]
-pub extern "C" fn zeltun_set_options(opt_flags: u32, tcp_mss: u16) -> i32 {
-    byptun_set_options(opt_flags, tcp_mss)
+pub extern "C" fn byptun_set_options(opt_flags: u32, tcp_mss: u16) -> i32 {
+    zeltun_set_options(opt_flags, tcp_mss)
 }
 
 #[no_mangle]
-pub extern "C" fn zeltun_get_stats(
+pub extern "C" fn byptun_get_stats(
     out_rx_bytes: *mut u64,
     out_tx_bytes: *mut u64,
     out_active_conns: *mut u32,
 ) -> i32 {
-    byptun_get_stats(out_rx_bytes, out_tx_bytes, out_active_conns)
+    zeltun_get_stats(out_rx_bytes, out_tx_bytes, out_active_conns)
 }
 
 #[no_mangle]
-pub extern "C" fn zeltun_stop() -> i32 {
-    byptun_stop()
+pub extern "C" fn byptun_stop() -> i32 {
+    zeltun_stop()
 }

@@ -12,7 +12,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use cache::{patch_txid, DnsCacheStore, InflightSlot};
-use upstream::{query_dns_direct_udp_ep, query_dns_over_socks_ep, resolve_upstream};
+#[cfg(test)]
+use upstream::query_dns_direct_udp_ep;
+use upstream::{resolve_direct_udp, resolve_upstream};
 
 use crate::config::live_config;
 use crate::driver::WintunSession;
@@ -30,6 +32,7 @@ pub struct DnsResolver {
 }
 
 impl DnsResolver {
+    #[cfg(test)]
     pub fn new(
         socks_addr: SocketAddr,
         phys_if_index: u32,
@@ -58,37 +61,56 @@ impl DnsResolver {
         }
     }
 
-    fn effective_endpoints(&self) -> (SocketAddr, u32, [u8; 4], [u8; 4], Option<[u8; 4]>, u64) {
+    fn effective_endpoints(&self) -> DnsEndpoints {
         if self.use_live {
             let cfg = live_config();
-            (
-                cfg.socks_addr(),
-                cfg.phys_if_index(),
-                cfg.phys_lan_ip(),
-                cfg.primary_dns(),
-                cfg.secondary_dns(),
-                cfg.dns_epoch(),
-            )
+            DnsEndpoints {
+                socks_addr: cfg.socks_addr(),
+                phys_if: cfg.phys_if_index(),
+                lan_ip: cfg.phys_lan_ip(),
+                primary_dns: cfg.primary_dns(),
+                secondary_dns: cfg.secondary_dns(),
+                epoch: cfg.dns_epoch(),
+            }
         } else {
-            (self.socks_addr, self.phys_if_index, self.lan_ip, [1, 1, 1, 1], Some([8, 8, 8, 8]), 0)
+            DnsEndpoints {
+                socks_addr: self.socks_addr,
+                phys_if: self.phys_if_index,
+                lan_ip: self.lan_ip,
+                primary_dns: [1, 1, 1, 1],
+                secondary_dns: Some([8, 8, 8, 8]),
+                epoch: 0,
+            }
         }
     }
 
-    pub fn set_phys_if_index(&mut self, if_index: u32) {
-        self.phys_if_index = if_index;
+    /// Resolves a DNS query with AAAA suppression, caching, in-flight deduplication, and upstream fallback.
+    #[cfg(test)]
+    pub async fn resolve(&self, query: &[u8]) -> Option<Vec<u8>> {
+        self.resolve_routed(query, false).await
     }
 
-    /// Resolves a DNS query with AAAA suppression, caching, in-flight deduplication, and upstream fallback.
-    pub async fn resolve(&self, query: &[u8]) -> Option<Vec<u8>> {
+    /// Resolves a DNS query isolated by route tag (`force_direct` skips SOCKS5 and uses physical UDP DNS).
+    pub async fn resolve_routed(&self, query: &[u8], force_direct: bool) -> Option<Vec<u8>> {
         if query.len() < 12 { return None; }
-        if is_aaaa_query(query) {
+        if (!self.use_live || live_config().ipv6_block()) && is_aaaa_query(query) {
             if let Some(nodata) = make_dns_nodata_response(query) {
                 return Some(nodata);
             }
         }
 
-        let (socks_addr, phys_if, lan_ip, p_dns, s_dns_opt, cur_epoch) = self.effective_endpoints();
-        let q_key = query[2..].to_vec();
+        let ep = self.effective_endpoints();
+        let (socks_addr, phys_if, lan_ip, p_dns, s_dns_opt, cur_epoch) = (
+            ep.socks_addr,
+            ep.phys_if,
+            ep.lan_ip,
+            ep.primary_dns,
+            ep.secondary_dns,
+            ep.epoch,
+        );
+        let mut q_key = Vec::with_capacity(query.len().saturating_sub(1));
+        q_key.push(u8::from(force_direct));
+        q_key.extend_from_slice(&query[2..]);
         if let Some(hit) = self.store.lookup(&q_key, cur_epoch, query) {
             return Some(hit);
         }
@@ -108,7 +130,14 @@ impl DnsResolver {
             InflightSlot::Leader(g) => Some(g),
         };
 
-        let upstream = resolve_upstream(socks_addr, phys_if, lan_ip, p_dns, s_dns_opt, query).await;
+        let upstream = if force_direct {
+            match resolve_direct_udp(phys_if, lan_ip, p_dns, s_dns_opt, query).await {
+                Some(resp) if !has_poisoned_dns_a_record_for_resolver(&resp, p_dns) => Some(resp),
+                _ => resolve_upstream(socks_addr, phys_if, lan_ip, p_dns, s_dns_opt, query).await,
+            }
+        } else {
+            resolve_upstream(socks_addr, phys_if, lan_ip, p_dns, s_dns_opt, query).await
+        };
         let resp = upstream.or_else(|| make_dns_servfail_response(query));
         if let Some(r) = &resp {
             self.store.store(q_key, cur_epoch, r);
@@ -119,33 +148,41 @@ impl DnsResolver {
         resp
     }
 
-    pub async fn query_dns_over_socks(&self, dns_server: [u8; 4], query: &[u8]) -> Option<Vec<u8>> {
-        query_dns_over_socks_ep(self.socks_addr, self.phys_if_index, self.lan_ip, dns_server, query).await
-    }
-
-    pub async fn query_dns_direct_udp(&self, dns_server: [u8; 4], query: &[u8]) -> Option<Vec<u8>> {
-        self.query_dns_direct_udp_port(dns_server, 53, query).await
-    }
-
+    #[cfg(test)]
     pub async fn query_dns_direct_udp_port(&self, dns_server: [u8; 4], port: u16, query: &[u8]) -> Option<Vec<u8>> {
         query_dns_direct_udp_ep(self.phys_if_index, self.lan_ip, dns_server, port, query).await
     }
 
-    pub fn handle_and_respond(
+    pub fn handle_and_respond_routed(
         &self,
         session_pkt: &Arc<WintunSession>,
-        src_ip: [u8; 4],
-        dst_ip: [u8; 4],
-        src_port: u16,
-        dst_port: u16,
+        src: ([u8; 4], u16),
+        dst: ([u8; 4], u16),
         query: &[u8],
+        force_direct: bool,
     ) {
+        self.handle_and_respond_auto(session_pkt, src, dst, query, move || force_direct);
+    }
+
+    pub fn handle_and_respond_auto<F>(
+        &self,
+        session_pkt: &Arc<WintunSession>,
+        src: ([u8; 4], u16),
+        dst: ([u8; 4], u16),
+        query: &[u8],
+        resolve_direct: F,
+    ) where
+        F: FnOnce() -> bool + Send + 'static,
+    {
         let resolver = self.clone();
         let session = session_pkt.clone();
         let query_owned = query.to_vec();
+        let (src_ip, src_port) = src;
+        let (dst_ip, dst_port) = dst;
 
         self.handle.spawn(async move {
-            if let Some(resp) = resolver.resolve(&query_owned).await {
+            let force_direct = resolve_direct();
+            if let Some(resp) = resolver.resolve_routed(&query_owned, force_direct).await {
                 // Restore src_ip to orig_dst_ip so Windows accepts the DNS response
                 let raw_pkt = build_udp_packet(dst_ip, src_ip, dst_port, src_port, &resp);
                 if session.inject_packet(&raw_pkt) {
@@ -154,4 +191,13 @@ impl DnsResolver {
             }
         });
     }
+}
+
+struct DnsEndpoints {
+    socks_addr: SocketAddr,
+    phys_if: u32,
+    lan_ip: [u8; 4],
+    primary_dns: [u8; 4],
+    secondary_dns: Option<[u8; 4]>,
+    epoch: u64,
 }

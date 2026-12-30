@@ -115,4 +115,105 @@ fn test_dns_poison_filter_rejects_dpi_and_accepts_clean_a_record() {
 
     let clean = build_dns_a_response([142, 250, 180, 14], 0);
     assert!(is_valid_unpoisoned_dns_response(&clean), "Must accept valid public A record");
+    assert!(has_poisoned_dns_a_record(&poisoned), "Must flag 10.10.34.35 as poisoned");
+    assert!(!has_poisoned_dns_a_record(&clean), "Must not flag public A record as poisoned");
+    let nxdomain_no_answer = vec![
+        0x12, 0x34, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0,
+        7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+        0, 1, 0, 1,
+    ];
+    assert!(!has_poisoned_dns_a_record(&nxdomain_no_answer), "Must preserve clean NXDOMAIN");
+}
+
+#[test]
+fn dns_poison_filter_allows_lan_answers_only_for_private_resolvers() {
+    let lan_answer = build_dns_a_response([192, 168, 1, 50], 0);
+    let dpi_answer = build_dns_a_response([10, 10, 34, 35], 0);
+
+    assert!(!has_poisoned_dns_a_record_for_resolver(&lan_answer, [192, 168, 1, 1]));
+    assert!(has_poisoned_dns_a_record_for_resolver(&dpi_answer, [192, 168, 1, 1]));
+    assert!(has_poisoned_dns_a_record_for_resolver(&lan_answer, [1, 1, 1, 1]));
+    assert!(has_poisoned_dns_a_record_for_resolver(&dpi_answer, [1, 1, 1, 1]));
+}
+
+#[tokio::test]
+async fn test_dns_routed_cache_is_isolated_between_direct_and_proxy() {
+    let resolver = DnsResolver::new("127.0.0.1:1".parse().unwrap(), 0, [0; 4], tokio::runtime::Handle::current());
+    let query = [
+        0x11, 0x22, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        6, b'd', b'i', b'r', b'e', b'c', b't', 3, b'c', b'o', b'm', 0,
+        0x00, 0x01, 0x00, 0x01,
+    ];
+    let mut direct_key = vec![1u8];
+    direct_key.extend_from_slice(&query[2..]);
+    let mut proxy_key = vec![0u8];
+    proxy_key.extend_from_slice(&query[2..]);
+
+    let direct_resp = build_dns_a_response([1, 2, 3, 4], 0);
+    let proxy_resp = build_dns_a_response([5, 6, 7, 8], 0);
+    resolver.store.store(direct_key, 0, &direct_resp);
+    resolver.store.store(proxy_key, 0, &proxy_resp);
+
+    let got_direct = resolver.resolve_routed(&query, true).await.unwrap();
+    let got_proxy = resolver.resolve_routed(&query, false).await.unwrap();
+    assert_eq!(&got_direct[got_direct.len() - 4..], &[1, 2, 3, 4]);
+    assert_eq!(&got_proxy[got_proxy.len() - 4..], &[5, 6, 7, 8]);
+}
+
+#[tokio::test]
+async fn test_socks_dns_rejects_servfail_and_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    for rcode in [2u8, 5u8] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut auth = [0u8; 3];
+            s.read_exact(&mut auth).await.unwrap();
+            s.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 53]).await.unwrap();
+            let mut len_buf = [0u8; 2];
+            s.read_exact(&mut len_buf).await.unwrap();
+            let qlen = u16::from_be_bytes(len_buf) as usize;
+            let mut q = vec![0u8; qlen];
+            s.read_exact(&mut q).await.unwrap();
+            let resp = build_dns_a_response([1, 1, 1, 1], rcode);
+            let rlen = (resp.len() as u16).to_be_bytes();
+            s.write_all(&rlen).await.unwrap();
+            s.write_all(&resp).await.unwrap();
+        });
+
+        let query = [
+            0xaa, 0xbb, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            7, b'd', b'i', b's', b'c', b'o', b'r', b'd', 3, b'c', b'o', b'm', 0,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        let res = upstream::query_dns_over_socks_ep(addr, 0, [0; 4], [1, 1, 1, 1], &query).await;
+        server.await.unwrap();
+        assert!(res.is_none(), "SOCKS5 DNS RCODE={rcode} must be treated as upstream failure");
+    }
+}
+
+#[test]
+fn dns_cache_prunes_expired_entries_before_clearing_live_entries() {
+    use std::time::{Duration, Instant};
+
+    let store = cache::DnsCacheStore::new(0);
+    let resp = build_dns_a_response([1, 2, 3, 4], 0);
+    // Insert 999 expired entries and 1 live entry.
+    {
+        let mut guard = store.cache.lock().unwrap();
+        let past = Instant::now() - Duration::from_secs(5);
+        for i in 0u32..999 {
+            guard.1.insert(i.to_le_bytes().to_vec(), (resp.clone(), past));
+        }
+        guard.1.insert(b"live".to_vec(), (resp.clone(), Instant::now() + Duration::from_secs(60)));
+    }
+    store.store(b"new".to_vec(), 0, &resp);
+    assert!(store.lookup(b"live", 0, &[0, 0]).is_some(), "live entry must survive pruning");
+    assert!(store.lookup(b"new", 0, &[0, 0]).is_some(), "new entry must be cached");
 }

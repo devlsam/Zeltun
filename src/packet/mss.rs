@@ -9,7 +9,7 @@ pub fn clamp_tcp_mss(pkt: &mut [u8], max_mss: u16) -> bool {
         return false;
     }
     let ihl = ((pkt[0] & 0x0f) * 4) as usize;
-    if pkt.len() < ihl + 20 {
+    if ihl < 20 || pkt.len() < ihl + 20 {
         return false;
     }
 

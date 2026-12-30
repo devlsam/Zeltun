@@ -93,6 +93,8 @@ async fn direct_udp_does_not_overtake_a_queued_packet() {
         is_dns: false,
         action: RouteAction::Direct,
         rule_ver: AtomicU32::new(0),
+        owner_retries: AtomicU8::new(0),
+        last_owner_check_ms: AtomicI64::new(0),
     };
 
     entry.send_outbound(destination, port, b"newer");
@@ -121,19 +123,23 @@ fn start_test_proxy(listener: &TcpListener) -> Arc<UdpNatEntry> {
         is_dns: false,
         action: RouteAction::Proxy,
         rule_ver: AtomicU32::new(0),
+        owner_retries: AtomicU8::new(0),
+        last_owner_check_ms: AtomicI64::new(0),
     });
     entry.send_outbound([127, 0, 0, 1], 12345, b"ping");
     spawn_udp_session_worker(
         &tokio::runtime::Handle::current(),
         entry.clone(),
         receiver,
-        listener.local_addr().unwrap(),
-        0,
-        [0; 4],
-        [198, 18, 0, 2],
-        50000,
-        Arc::new(WintunSession::closed_for_test()),
-        Instant::now(),
+        UdpWorkerCtx {
+            socks_addr: listener.local_addr().unwrap(),
+            phys_if: 0,
+            lan_ip: [0; 4],
+            tun_ip: [198, 18, 0, 2],
+            src_port: 50000,
+            session_pkt: Arc::new(WintunSession::closed_for_test()),
+            start_time: Instant::now(),
+        },
     );
     entry
 }
@@ -192,4 +198,73 @@ async fn closing_proxy_session_cancels_pending_socks_handshake() {
     })
     .await
     .expect("an expired session must close TCP while waiting for the SOCKS handshake");
+}
+
+#[tokio::test]
+async fn socks5_udp_associate_accepts_ipv6_reply_atyp() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay = UdpSocket::bind("[::1]:0").await.unwrap();
+    let relay_port = relay.local_addr().unwrap().port().to_be_bytes();
+
+    let server = tokio::spawn(async move {
+        let (mut control, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        control.read_exact(&mut greeting).await.unwrap();
+        control.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0; 10];
+        control.read_exact(&mut request).await.unwrap();
+        // ATYP=0x04 with ::1 and relay_port
+        let mut reply = [0u8; 22];
+        reply[..4].copy_from_slice(&[5, 0, 0, 4]);
+        reply[19] = 1;
+        reply[20..22].copy_from_slice(&relay_port);
+        control.write_all(&reply).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (len, _) = relay.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[10..len], b"v6-ok");
+    });
+
+    let client = Socks5UdpClient::connect(addr, 0, [0; 4]).await.unwrap();
+    client.send_packet([8, 8, 8, 8], 53, b"v6-ok").await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn socks5_udp_recv_decodes_ipv4_mapped_ipv6_atyp() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_port = relay.local_addr().unwrap().port().to_be_bytes();
+
+    let server = tokio::spawn(async move {
+        let (mut control, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        control.read_exact(&mut greeting).await.unwrap();
+        control.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0; 10];
+        control.read_exact(&mut request).await.unwrap();
+        control
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, relay_port[0], relay_port[1]])
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 64];
+        let (_, client_udp) = relay.recv_from(&mut buf).await.unwrap();
+        let mut pkt = Vec::with_capacity(22 + 5);
+        pkt.extend_from_slice(&[0, 0, 0, 4]);
+        pkt.extend_from_slice(&std::net::Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped().octets());
+        pkt.extend_from_slice(&53u16.to_be_bytes());
+        pkt.extend_from_slice(b"reply");
+        relay.send_to(&pkt, client_udp).await.unwrap();
+    });
+
+    let client = Socks5UdpClient::connect(addr, 0, [0; 4]).await.unwrap();
+    client.send_packet([8, 8, 8, 8], 53, b"query").await.unwrap();
+    let mut recv_buf = [0u8; 64];
+    let (n, src_ip, src_port) = client.recv_packet(&mut recv_buf).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(src_ip, [8, 8, 8, 8]);
+    assert_eq!(src_port, 53);
+    assert_eq!(&recv_buf[..n], b"reply");
 }

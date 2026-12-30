@@ -1,6 +1,6 @@
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 use tokio::sync::{mpsc, Notify};
@@ -31,6 +31,8 @@ pub struct UdpNatEntry {
     pub is_dns: bool,
     pub action: RouteAction,
     pub rule_ver: AtomicU32,
+    pub(crate) owner_retries: AtomicU8,
+    pub(crate) last_owner_check_ms: AtomicI64,
 }
 
 #[inline(always)]
@@ -116,30 +118,37 @@ pub(crate) fn unpack_udp_dst(val: u64) -> ([u8; 4], u16) {
     ((val as u32).to_le_bytes(), (val >> 32) as u16)
 }
 
+pub struct UdpWorkerCtx {
+    pub socks_addr: SocketAddr,
+    pub phys_if: u32,
+    pub lan_ip: [u8; 4],
+    pub tun_ip: [u8; 4],
+    pub src_port: u16,
+    pub session_pkt: Arc<WintunSession>,
+    pub start_time: Instant,
+}
+
 #[inline]
 fn inject_udp_reply(
-    session_pkt: &Arc<WintunSession>,
+    ctx: &UdpWorkerCtx,
     entry: &UdpNatEntry,
     mut r_ip: [u8; 4],
-    tun_ip: [u8; 4],
     mut r_port: u16,
-    src_port: u16,
     payload: &[u8],
-    start_time: Instant,
 ) {
-    entry.last_active.store(elapsed_ms(start_time), Ordering::Relaxed);
+    entry.last_active.store(elapsed_ms(ctx.start_time), Ordering::Relaxed);
     if r_ip == [0, 0, 0, 0] || r_port == 0 {
         let (fb_ip, fb_port) = unpack_udp_dst(entry.last_dst.load(Ordering::Relaxed));
         if r_ip == [0, 0, 0, 0] { r_ip = fb_ip; }
         if r_port == 0 { r_port = fb_port; }
     }
     let mut pkt_buf = [0u8; 4096];
-    let pkt_len = build_udp_packet_into(r_ip, tun_ip, r_port, src_port, payload, &mut pkt_buf);
+    let pkt_len = build_udp_packet_into(r_ip, ctx.tun_ip, r_port, ctx.src_port, payload, &mut pkt_buf);
     let ok = if pkt_len > 0 {
-        session_pkt.inject_packet(&pkt_buf[..pkt_len]).then(|| TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed)).is_some()
+        ctx.session_pkt.inject_packet(&pkt_buf[..pkt_len]).then(|| TX_BYTES.fetch_add(pkt_len as u64, Ordering::Relaxed)).is_some()
     } else {
-        let resp = build_udp_packet(r_ip, tun_ip, r_port, src_port, payload);
-        session_pkt.inject_packet(&resp).then(|| TX_BYTES.fetch_add(resp.len() as u64, Ordering::Relaxed)).is_some()
+        let resp = build_udp_packet(r_ip, ctx.tun_ip, r_port, ctx.src_port, payload);
+        ctx.session_pkt.inject_packet(&resp).then(|| TX_BYTES.fetch_add(resp.len() as u64, Ordering::Relaxed)).is_some()
     };
     if ok {
         record_udp_bytes(entry.action, payload.len());
@@ -152,33 +161,33 @@ pub fn spawn_udp_session_worker(
     handle: &tokio::runtime::Handle,
     entry: Arc<UdpNatEntry>,
     mut rx: mpsc::Receiver<([u8; 4], u16, Vec<u8>)>,
-    socks_addr: SocketAddr,
-    phys_if: u32,
-    lan_ip: [u8; 4],
-    tun_ip: [u8; 4],
-    src_port: u16,
-    session_pkt: Arc<WintunSession>,
-    start_time: Instant,
+    ctx: UdpWorkerCtx,
 ) {
     handle.spawn(async move {
         let run = async {
             match entry.action {
                 RouteAction::Direct => {
-                    run_direct_udp_worker(&entry, rx, phys_if, lan_ip, tun_ip, src_port, &session_pkt, start_time).await;
+                    run_direct_udp_worker(&entry, rx, &ctx).await;
                 }
-                RouteAction::Proxy => match Socks5UdpClient::connect(socks_addr, phys_if).await {
+                RouteAction::Proxy => match Socks5UdpClient::connect(ctx.socks_addr, ctx.phys_if, ctx.lan_ip).await {
                     Ok(proxy) => {
                         let proxy = Arc::new(proxy);
                         while let Ok((d_ip, d_port, data)) = rx.try_recv() {
                             if entry.closed.load(Ordering::Acquire) { break; }
-                            let _ = proxy.send_packet(d_ip, d_port, &data).await;
+                            match proxy.send_packet(d_ip, d_port, &data).await {
+                                Ok(()) => record_udp_bytes(entry.action, data.len()),
+                                Err(_) => { DROPPED_PKTS.fetch_add(1, Ordering::Relaxed); }
+                            }
                         }
                         let _ = entry.proxy.set(Arc::downgrade(&proxy));
 
                         let sending = async {
                             while let Some((d_ip, d_port, data)) = rx.recv().await {
                                 if entry.closed.load(Ordering::Acquire) { break; }
-                                let _ = proxy.send_packet(d_ip, d_port, &data).await;
+                                match proxy.send_packet(d_ip, d_port, &data).await {
+                                    Ok(()) => record_udp_bytes(entry.action, data.len()),
+                                    Err(_) => { DROPPED_PKTS.fetch_add(1, Ordering::Relaxed); }
+                                }
                             }
                         };
 
@@ -187,7 +196,7 @@ pub fn spawn_udp_session_worker(
                             while !entry.closed.load(Ordering::Acquire) {
                                 match proxy.recv_packet(&mut buf).await {
                                     Ok((n, r_ip, r_port)) => {
-                                        inject_udp_reply(&session_pkt, &entry, r_ip, tun_ip, r_port, src_port, &buf[..n], start_time);
+                                        inject_udp_reply(&ctx, &entry, r_ip, r_port, &buf[..n]);
                                     }
                                     Err(_) => break,
                                 }
@@ -202,7 +211,7 @@ pub fn spawn_udp_session_worker(
                     Err(e) => {
                         crate::config::push_log(crate::config::LOG_WARN, format!("SOCKS5 UDP Associate failed: {}", e));
                         if entry.is_dns && !OPTIONS.is_enabled(OPT_STRICT_ANTI_LEAK) {
-                            run_direct_udp_worker(&entry, rx, phys_if, lan_ip, tun_ip, src_port, &session_pkt, start_time).await;
+                            run_direct_udp_worker(&entry, rx, &ctx).await;
                         } else {
                             DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
                         }
@@ -224,22 +233,17 @@ pub fn spawn_udp_session_worker(
 async fn run_direct_udp_worker(
     entry: &UdpNatEntry,
     mut rx: mpsc::Receiver<([u8; 4], u16, Vec<u8>)>,
-    phys_if: u32,
-    lan_ip: [u8; 4],
-    tun_ip: [u8; 4],
-    src_port: u16,
-    session_pkt: &Arc<WintunSession>,
-    start_time: Instant,
+    ctx: &UdpWorkerCtx,
 ) {
     let direct = match entry.direct {
         Some(ref d) => d.clone(),
-        None => match DirectUdpSession::new(phys_if, lan_ip) {
+        None => match DirectUdpSession::new(ctx.phys_if, ctx.lan_ip) {
             Ok(d) => Arc::new(d),
             Err(error) => {
                 DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
                 crate::config::push_log(
                     crate::config::LOG_WARN,
-                    format!("UDP src_port={src_port} direct socket failed on if_index={phys_if}: {error}"),
+                    format!("UDP src_port={} direct socket failed on if_index={}: {error}", ctx.src_port, ctx.phys_if),
                 );
                 entry.close();
                 return;
@@ -266,7 +270,7 @@ async fn run_direct_udp_worker(
         while !entry.closed.load(Ordering::Acquire) {
             match direct.recv_packet(&mut buf).await {
                 Ok((n, r_ip, r_port)) if !entry.closed.load(Ordering::Acquire) => {
-                    inject_udp_reply(session_pkt, entry, r_ip, tun_ip, r_port, src_port, &buf[..n], start_time);
+                    inject_udp_reply(ctx, entry, r_ip, r_port, &buf[..n]);
                 }
                 _ => break,
             }

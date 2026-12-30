@@ -2,11 +2,12 @@ use std::ffi::c_void;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
+use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryW,
+    GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryExW,
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 
 pub type WintunAdapterHandle = *mut c_void;
@@ -71,38 +72,43 @@ fn own_module_dir() -> Option<PathBuf> {
 fn find_wintun_dll() -> Option<PathBuf> {
     if let Some(dir) = own_module_dir() {
         let sibling = dir.join("wintun.dll");
-        if sibling.exists() && sibling.is_file() {
+        if sibling.is_absolute() && sibling.is_file() {
             return Some(sibling);
-        }
-    }
-
-    let candidates = [
-        PathBuf::from("wintun.dll"),
-        PathBuf::from("./wintun.dll"),
-        PathBuf::from("bin/wintun.dll"),
-        PathBuf::from("assets/wintun.dll"),
-        PathBuf::from("../assets/wintun.dll"),
-        PathBuf::from("zeltun/assets/wintun.dll"),
-        PathBuf::from(r"C:\ProgramData\BYP\wintun.dll"),
-        PathBuf::from(r"C:\ProgramData\Zeltun\wintun.dll"),
-    ];
-
-    for c in &candidates {
-        if c.exists() && c.is_file() {
-            return Some(c.clone());
         }
     }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let next_to_exe = dir.join("wintun.dll");
-            if next_to_exe.exists() {
+            if next_to_exe.is_absolute() && next_to_exe.is_file() {
                 return Some(next_to_exe);
             }
         }
     }
 
+    #[cfg(any(test, debug_assertions))]
+    {
+        let dev_asset = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("wintun.dll");
+        if dev_asset.is_absolute() && dev_asset.is_file() {
+            return Some(dev_asset);
+        }
+    }
+
     None
+}
+
+struct ModuleGuard(HMODULE);
+
+impl Drop for ModuleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
 }
 
 impl WintunLib {
@@ -113,16 +119,27 @@ impl WintunLib {
         }
 
         let path = find_wintun_dll().ok_or_else(|| {
-            "wintun.dll not found in current directory, exe directory, or ProgramData/Byptun/bin".to_string()
+            "wintun.dll not found beside zeltun.dll or the host executable".to_string()
         })?;
 
         let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
         wide_path.push(0);
 
-        let h_mod = unsafe { LoadLibraryW(wide_path.as_ptr()) };
+        let h_mod = unsafe {
+            LoadLibraryExW(
+                wide_path.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if h_mod.is_null() {
-            return Err(format!("Failed to LoadLibraryW({:?})", path));
+            return Err(format!(
+                "Failed to load wintun.dll from {:?}: {}",
+                path,
+                std::io::Error::last_os_error()
+            ));
         }
+        let guard = ModuleGuard(h_mod);
 
         macro_rules! get_proc {
             ($h:expr, $fn_type:ty, $name:expr) => {{
@@ -130,7 +147,7 @@ impl WintunLib {
                 if p.is_none() {
                     return Err(format!("Missing symbol in wintun.dll: {}", $name));
                 }
-                unsafe { std::mem::transmute::<_, $fn_type>(p.unwrap()) }
+                unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $fn_type>(p.unwrap()) }
             }};
         }
 
@@ -153,15 +170,40 @@ impl WintunLib {
         });
 
         let raw = Box::into_raw(lib);
-        if let Err(_) = WINTUN_LIB.compare_exchange(
-            std::ptr::null_mut(),
-            raw,
-            Ordering::Release,
-            Ordering::Acquire,
-        ) {
+        if WINTUN_LIB
+            .compare_exchange(
+                std::ptr::null_mut(),
+                raw,
+                Ordering::Release,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            // Keep the winning module loaded for the life of the host process.
+            std::mem::forget(guard);
+        } else {
             unsafe { drop(Box::from_raw(raw)) };
+            // `guard` drops here and calls FreeLibrary on the duplicate handle.
         }
 
         Ok(unsafe { &*WINTUN_LIB.load(Ordering::Acquire) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_wintun_dll_returns_existing_absolute_path() {
+        let path = find_wintun_dll().expect("wintun.dll should be found during tests");
+        assert!(path.is_absolute(), "path must be absolute: {path:?}");
+        assert!(path.is_file(), "path must be an existing file: {path:?}");
+        assert!(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("wintun.dll")),
+            "unexpected filename: {path:?}"
+        );
     }
 }

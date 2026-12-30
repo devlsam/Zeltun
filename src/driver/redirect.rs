@@ -92,6 +92,7 @@ pub fn start_tcp_redirect_router_live(listener: TcpListener, running: Arc<Atomic
     start_tcp_redirect_router_inner(listener, running, true, "127.0.0.1:10808".to_string(), 0, [0; 4]);
 }
 
+#[cfg(test)]
 pub fn start_tcp_redirect_router(
     listener: TcpListener,
     running: Arc<AtomicBool>,
@@ -102,6 +103,8 @@ pub fn start_tcp_redirect_router(
     start_tcp_redirect_router_inner(listener, running, false, socks_target, phys_idx, phys_lan_ip);
 }
 
+const MAX_ACTIVE_TCP_CONNS: usize = 2048;
+
 fn start_tcp_redirect_router_inner(
     listener: TcpListener,
     running: Arc<AtomicBool>,
@@ -111,13 +114,32 @@ fn start_tcp_redirect_router_inner(
     fixed_lan_ip: [u8; 4],
 ) {
     let fixed_socks: SocketAddr = socks_target.parse().unwrap_or_else(|_| "127.0.0.1:10808".parse().unwrap());
+    let limiter = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_TCP_CONNS));
     tokio::spawn(async move {
         while running.load(Ordering::Acquire) {
-            let Ok((client_conn, client_addr)) = listener.accept().await else { break };
+            let (client_conn, client_addr) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
+                    push_log(LOG_WARN, format!("TCP redirect accept error: {error}"));
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = limiter.clone().try_acquire_owned() else {
+                DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
+                if OPTIONS.is_enabled(OPT_TRACE_TCP_ROUTES) {
+                    push_log(LOG_WARN, "TCP redirect concurrency limit reached; dropping connection");
+                }
+                continue;
+            };
             let src_port = client_addr.port();
             tokio::spawn(async move {
+                let _permit = permit;
                 ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
-                let session_info = SESSIONS.load(src_port);
+                let (session_info, expected_raw) = SESSIONS.load_raw(src_port);
                 if let Some((dst_ip, dst_port)) = session_info {
                     let dest = SocketAddrV4::new(Ipv4Addr::from(dst_ip), dst_port);
                     let mut route = resolve_tcp_action(src_port, dest).await;
@@ -173,10 +195,18 @@ fn start_tcp_redirect_router_inner(
                             }
                             Err(error) => {
                                 DROPPED_PKTS.fetch_add(1, Ordering::Relaxed);
-                                if route.reason == "bypass-ip" && route.owner.is_none() {
-                                    route.owner = RESOLVER.resolve_process_by_port_once(src_port);
+                                let trace = OPTIONS.is_enabled(OPT_TRACE_TCP_ROUTES);
+                                let is_expected_direct_remote_err = action == RouteAction::Direct
+                                    && matches!(
+                                        error.kind(),
+                                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionRefused
+                                    );
+                                if trace || !is_expected_direct_remote_err {
+                                    if route.reason == "bypass-ip" && route.owner.is_none() {
+                                        route.owner = RESOLVER.resolve_process_by_port_once(src_port);
+                                    }
+                                    push_log(LOG_WARN, format!("TCP src_port={src_port} dst={dest} {route} dial failed on if_index={phys_idx}: {error}"));
                                 }
-                                push_log(LOG_WARN, format!("TCP src_port={src_port} dst={dest} {route} dial failed on if_index={phys_idx}: {error}"));
                             }
                         }
                     }
@@ -187,6 +217,12 @@ fn start_tcp_redirect_router_inner(
                     }
                 }
                 ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+                if expected_raw != 0 {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        SESSIONS.compare_and_clear(src_port, expected_raw);
+                    });
+                }
             });
         }
     });

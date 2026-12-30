@@ -27,7 +27,6 @@ impl Drop for AdapterHandle {
 
 pub struct WintunAdapter {
     handle: Option<Arc<AdapterHandle>>,
-    name: String,
     if_index: u32,
 }
 
@@ -75,17 +74,12 @@ impl WintunAdapter {
 
         Ok(Self {
             handle: Some(handle),
-            name: name.to_string(),
             if_index,
         })
     }
 
     pub fn if_index(&self) -> u32 {
         self.if_index
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
     }
 
     pub fn start_session(&self, capacity: u32) -> Result<WintunSession, String> {
@@ -211,10 +205,6 @@ impl WintunSession {
         native
             .as_ref()
             .is_some_and(|session| send_packet(session, &self.send_mu, packet))
-    }
-
-    pub fn end(&mut self) {
-        self.end_shared();
     }
 
     pub(crate) fn end_shared(&self) {

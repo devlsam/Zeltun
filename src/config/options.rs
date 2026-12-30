@@ -21,6 +21,12 @@ pub struct RuntimeOptions {
     pub tcp_mss: AtomicU16,
 }
 
+impl Default for RuntimeOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RuntimeOptions {
     pub const fn new() -> Self {
         Self {

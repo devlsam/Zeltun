@@ -61,7 +61,7 @@ async fn test_socks5_loopback_connect() {
 #[tokio::test]
 async fn test_direct_dial_physical_adapter() {
     let target: SocketAddr = "1.1.1.1:80".parse().unwrap();
-    let phy = crate::engine::detect_physical_adapter();
+    let phy = crate::driver::detect_physical_adapter();
     if phy.if_index > 0 {
         if let Ok(mut stream) = dial_direct_tcp(target, phy.if_index, phy.lan_ip).await {
             let _ = stream.write_all(b"HEAD / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n").await;
@@ -73,7 +73,7 @@ async fn test_direct_dial_physical_adapter() {
 
 #[tokio::test]
 async fn test_real_phys_if_loopback_socks5_connect() {
-    let phy = crate::engine::detect_physical_adapter();
+    let phy = crate::driver::detect_physical_adapter();
     let real_if_index = if phy.if_index > 0 { phy.if_index } else { 12 };
     let real_lan_ip = phy.lan_ip;
 
@@ -142,7 +142,7 @@ async fn test_redirect_loopback_socks5_with_phys_if() {
     router.set_rules(crate::router::SplitMode::Global, "");
     router.set_self_pid_for_test(999_999);
 
-    let phy = crate::engine::detect_physical_adapter();
+    let phy = crate::driver::detect_physical_adapter();
     let real_if_index = if phy.if_index > 0 { phy.if_index } else { 12 };
     let real_lan_ip = phy.lan_ip;
 

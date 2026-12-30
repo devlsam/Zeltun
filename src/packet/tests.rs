@@ -148,6 +148,27 @@ fn test_mss_clamp_exact_checksum() {
 }
 
 #[test]
+fn malformed_ipv4_ihl_is_rejected_without_mutating_headers() {
+    let tun_ip = [198, 19, 0, 2];
+    let tun_gw = [198, 19, 0, 1];
+    for first_byte in [0x40u8, 0x43u8] {
+        let mut pkt = [0u8; 64];
+        pkt[0] = first_byte;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&tun_ip);
+        pkt[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        let before = pkt;
+
+        assert!(!rewrite_outbound_tcp(&mut pkt, tun_ip, tun_gw, 30000));
+        assert!(!rewrite_inbound_tcp(&mut pkt, tun_ip, tun_gw, 30000));
+        assert!(!clamp_tcp_mss(&mut pkt, 1360));
+        let mut icmp_out = [0u8; 64];
+        assert!(build_icmp_port_unreachable(&pkt, &mut icmp_out).is_none());
+        assert_eq!(pkt, before);
+    }
+}
+
+#[test]
 fn test_icmp_port_unreachable_generation() {
     let udp_pkt = build_udp_packet([198, 19, 0, 2], [142, 250, 180, 14], 54321, 443, b"QUIC_DATA");
     let mut icmp_out = [0u8; 64];
@@ -160,4 +181,28 @@ fn test_icmp_port_unreachable_generation() {
     assert_eq!(icmp_out[21], 3); // Code 3
     assert_eq!(calc_ipv4_checksum(&icmp_out[0..20]), u16::from_be_bytes([icmp_out[10], icmp_out[11]]));
     assert_eq!(calc_icmp_checksum(&icmp_out[20..56]), u16::from_be_bytes([icmp_out[22], icmp_out[23]]));
+}
+
+#[test]
+fn nat_sessions_preserve_active_entry_and_guard_generation_on_clear() {
+    let table = NatSessionTable::new();
+    let port = 55123u16;
+    table.store(port, [1, 1, 1, 1], 443);
+    let (_, old_raw) = table.load_raw(port);
+
+    // Non-SYN helper must not overwrite an active entry on the same port.
+    table.store_if_empty(port, [8, 8, 8, 8], 53);
+    assert_eq!(table.load(port), Some(([1, 1, 1, 1], 443)));
+
+    // Reusing the port with the exact same (ip, port) must mint a distinct generation.
+    table.store(port, [1, 1, 1, 1], 443);
+    let (_, new_raw) = table.load_raw(port);
+    assert_ne!(old_raw, new_raw);
+    assert!(!table.compare_and_clear(port, old_raw));
+    assert_eq!(table.load(port), Some(([1, 1, 1, 1], 443)));
+    assert!(table.compare_and_clear(port, new_raw));
+    assert_eq!(table.load(port), None);
+
+    table.store_if_empty(port, [9, 9, 9, 9], 443);
+    assert_eq!(table.load(port), Some(([9, 9, 9, 9], 443)));
 }

@@ -42,7 +42,10 @@ impl UserspaceRules {
         if mode == SplitMode::Global {
             return rules;
         }
-        for app in apps.split(',').map(|app| app.trim().trim_matches('"').trim()) {
+        for app in apps
+            .split([',', ';', '\n', '\r'])
+            .map(|app| app.trim().trim_matches('"').trim())
+        {
             let hash = normalize_and_hash_app(app);
             if hash == 0 {
                 continue;
@@ -50,6 +53,14 @@ impl UserspaceRules {
             if Path::new(app).is_absolute() {
                 let path = normalise_image_path(app);
                 rules.paths_by_name.entry(hash).or_default().insert(path);
+                if let Some(final_path) = crate::proc::image::final_dos_path(app) {
+                    let final_norm = normalise_image_path(&final_path);
+                    let final_hash = normalize_and_hash_app(&final_path);
+                    rules.paths_by_name.entry(hash).or_default().insert(final_norm.clone());
+                    if final_hash != 0 {
+                        rules.paths_by_name.entry(final_hash).or_default().insert(final_norm);
+                    }
+                }
             } else {
                 rules.app_hashes.insert(hash);
             }
@@ -132,20 +143,21 @@ impl SplitRouter {
 
     #[inline(always)]
     pub fn rule_version(&self) -> u32 { self.rule_version.load(Ordering::Acquire) }
+    #[cfg(test)]
     pub fn set_self_pid_for_test(&self, pid: u32) { self.self_pid.store(pid, Ordering::Release); }
     pub fn set_proxy_pid(&self, pid: u32) {
         if self.proxy_pid.swap(pid, Ordering::AcqRel) != pid { self.rule_version.fetch_add(1, Ordering::AcqRel); }
     }
     pub fn get_mode(&self) -> SplitMode {
-        self.app_policy.read().unwrap().effective_mode()
+        self.app_policy.read().unwrap_or_else(|e| e.into_inner()).effective_mode()
     }
 
     pub(crate) fn native_exclusions(&self) -> bool {
-        self.app_policy.read().unwrap().native_exclusions
+        self.app_policy.read().unwrap_or_else(|e| e.into_inner()).native_exclusions
     }
 
     pub(crate) fn set_native_exclusions(&self, enabled: bool) {
-        let mut policy = self.app_policy.write().unwrap();
+        let mut policy = self.app_policy.write().unwrap_or_else(|e| e.into_inner());
         if policy.native_exclusions != enabled || policy.legacy_native_only != enabled {
             policy.native_exclusions = enabled;
             policy.legacy_native_only = enabled;
@@ -164,7 +176,7 @@ impl SplitRouter {
     }
 
     pub fn add_bypassed_ip(&self, ip: [u8; 4]) -> bool {
-        let mut guard = self.bypassed_ips.write().unwrap();
+        let mut guard = self.bypassed_ips.write().unwrap_or_else(|e| e.into_inner());
         let inserted = guard.insert(ip);
         if inserted {
             self.sync_fast_bypass(&guard);
@@ -173,18 +185,8 @@ impl SplitRouter {
         inserted
     }
 
-    pub fn remove_bypassed_ip(&self, ip: [u8; 4]) -> bool {
-        let mut guard = self.bypassed_ips.write().unwrap();
-        let removed = guard.remove(&ip);
-        if removed {
-            self.sync_fast_bypass(&guard);
-            self.rule_version.fetch_add(1, Ordering::AcqRel);
-        }
-        removed
-    }
-
     pub fn clear_bypassed_ips(&self) {
-        let mut guard = self.bypassed_ips.write().unwrap();
+        let mut guard = self.bypassed_ips.write().unwrap_or_else(|e| e.into_inner());
         if !guard.is_empty() {
             guard.clear();
             self.sync_fast_bypass(&guard);
@@ -200,14 +202,14 @@ impl SplitRouter {
             let target = u32::from_ne_bytes(ip);
             return self.fast_bypass_ips[..len].iter().any(|s| s.load(Ordering::Relaxed) == target);
         }
-        self.bypassed_ips.read().unwrap().contains(&ip)
+        self.bypassed_ips.read().unwrap_or_else(|e| e.into_inner()).contains(&ip)
     }
 
-    pub fn get_bypassed_ips(&self) -> Vec<[u8; 4]> { self.bypassed_ips.read().unwrap().iter().copied().collect() }
+    pub fn get_bypassed_ips(&self) -> Vec<[u8; 4]> { self.bypassed_ips.read().unwrap_or_else(|e| e.into_inner()).iter().copied().collect() }
 
     pub fn set_rules(&self, mode: SplitMode, apps_csv: &str) {
         let rules = UserspaceRules::from_csv(mode, apps_csv);
-        let mut policy = self.app_policy.write().unwrap();
+        let mut policy = self.app_policy.write().unwrap_or_else(|e| e.into_inner());
         policy.userspace = rules;
         self.rule_version.fetch_add(1, Ordering::AcqRel);
     }
@@ -242,6 +244,29 @@ impl SplitRouter {
         app_name_bytes: &[u8],
         dst_ip: [u8; 4],
     ) -> (RouteAction, &'static str) {
+        self.decide_with_ancestors(pid, app_name_bytes, dst_ip, |p| {
+            crate::proc::RESOLVER
+                .ancestor_pids(p)
+                .into_iter()
+                .filter_map(|apid| {
+                    crate::proc::RESOLVER
+                        .get_process_image(apid)
+                        .map(|(n, l)| (apid, n, l))
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn decide_with_ancestors<F>(
+        &self,
+        pid: u32,
+        app_name_bytes: &[u8],
+        dst_ip: [u8; 4],
+        ancestors: F,
+    ) -> (RouteAction, &'static str)
+    where
+        F: FnOnce(u32) -> Vec<(u32, [u8; crate::proc::NAME_MAX_LEN], usize)>,
+    {
         if self.is_bypassed_ip(dst_ip) {
             return (RouteAction::Direct, "bypass-ip");
         }
@@ -266,20 +291,58 @@ impl SplitRouter {
             return (RouteAction::Direct, "lan-bypass");
         }
 
-        let (mode, in_list) = {
-            let policy = self.app_policy.read().unwrap();
+        let (mode, direct_match) = {
+            let policy = self.app_policy.read().unwrap_or_else(|e| e.into_inner());
             let mode = policy.effective_mode();
-            let in_list = mode != SplitMode::Global
-                && policy.userspace.matches_app(app_name_bytes, || crate::proc::image::process_path(pid));
-            (mode, in_list)
+            if mode == SplitMode::Global {
+                return (RouteAction::Proxy, "global-policy");
+            }
+            let direct_match = policy
+                .userspace
+                .matches_app(app_name_bytes, || crate::proc::image::process_path(pid));
+            (mode, direct_match)
         };
 
-        match (mode, in_list) {
-            (SplitMode::Global, _) => (RouteAction::Proxy, "global-policy"),
-            (SplitMode::Include, true) => (RouteAction::Proxy, "included-app"),
-            (SplitMode::Include, false) => (RouteAction::Direct, "outside-include"),
-            (SplitMode::Exclude, true) => (RouteAction::Direct, "excluded-app"),
-            (SplitMode::Exclude, false) => (RouteAction::Proxy, "outside-exclude"),
+        if direct_match {
+            return match mode {
+                SplitMode::Include => (RouteAction::Proxy, "included-app"),
+                SplitMode::Exclude => (RouteAction::Direct, "excluded-app"),
+                SplitMode::Global => (RouteAction::Proxy, "global-policy"),
+            };
+        }
+
+        if pid > 0 {
+            let chain = ancestors(pid);
+            if !chain.is_empty() {
+                let policy = self.app_policy.read().unwrap_or_else(|e| e.into_inner());
+                let current_mode = policy.effective_mode();
+                if current_mode == SplitMode::Global {
+                    return (RouteAction::Proxy, "global-policy");
+                }
+                let ancestor_match = chain.iter().any(|(apid, aname, alen)| {
+                    policy
+                        .userspace
+                        .matches_app(&aname[..*alen], || crate::proc::image::process_path(*apid))
+                });
+                if ancestor_match {
+                    return match current_mode {
+                        SplitMode::Include => (RouteAction::Proxy, "included-child"),
+                        SplitMode::Exclude => (RouteAction::Direct, "excluded-child"),
+                        SplitMode::Global => (RouteAction::Proxy, "global-policy"),
+                    };
+                }
+                return match current_mode {
+                    SplitMode::Include => (RouteAction::Direct, "outside-include"),
+                    SplitMode::Exclude => (RouteAction::Proxy, "outside-exclude"),
+                    SplitMode::Global => (RouteAction::Proxy, "global-policy"),
+                };
+            }
+        }
+
+        match mode {
+            SplitMode::Global => (RouteAction::Proxy, "global-policy"),
+            SplitMode::Include => (RouteAction::Direct, "outside-include"),
+            SplitMode::Exclude => (RouteAction::Proxy, "outside-exclude"),
         }
     }
 }

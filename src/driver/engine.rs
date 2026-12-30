@@ -10,7 +10,7 @@ use super::redirect::start_tcp_redirect_router_live;
 use super::routes::*;
 use super::session::{WintunAdapter, WintunSession};
 use super::worker::start_packet_worker;
-use crate::config::{fmt_ipv4, live_config, push_log, set_last_error, LOG_INFO};
+use crate::config::{fmt_ipv4, live_config, push_log, set_last_error, LOG_INFO, LOG_WARN};
 use crate::dns::DnsResolver;
 use crate::ffi::{ENGINE, ROUTER, RUNNING};
 use crate::ghost_lane::{ExecutablePaths, GhostLaneDriver};
@@ -32,6 +32,7 @@ pub struct TunnelEngine {
     packet_worker: Option<std::thread::JoinHandle<()>>,
     worker_runtime: Option<Runtime>,
     bypassed_routes: Arc<Mutex<Vec<[u8; 4]>>>,
+    udp_manager: Option<Arc<UdpManager>>,
     ghost_lane: Option<GhostLaneDriver>,
 }
 
@@ -56,6 +57,7 @@ impl TunnelEngine {
             packet_worker: None,
             worker_runtime: None,
             bypassed_routes: Arc::new(Mutex::new(Vec::new())),
+            udp_manager: None,
             ghost_lane: None,
         }
     }
@@ -63,10 +65,6 @@ impl TunnelEngine {
     pub(crate) fn with_ghost_lane(mut self, split: Option<GhostLaneDriver>) -> Self {
         self.ghost_lane = split;
         self
-    }
-
-    pub fn start(&mut self) -> Result<(), String> {
-        self.start_with_rules(None, None)
     }
 
     pub(crate) fn start_with_rules(
@@ -79,14 +77,20 @@ impl TunnelEngine {
         }
 
         let cfg = live_config();
+        self.udp_manager.take();
         let gw_str = fmt_ipv4(self.tun_gw);
-        cleanup_stale_tun_state(&self.adapter_name, &gw_str);
+        cleanup_stale_tun_state_fast(&gw_str);
+        flush_dns_cache();
 
         if let Some(r) = ROUTER.get() {
             r.set_tun_endpoints(self.tun_ip, self.tun_gw);
             r.clear_bypassed_ips();
             r.set_proxy_pid(0);
         }
+
+        let fw_adapter = self.adapter_name.clone();
+        let fw_ip = self.tun_ip;
+        let mut fw_task = ThreadJoinGuard::spawn(move || ensure_adapter_firewall_rule(&fw_adapter, fw_ip));
 
         push_log(LOG_INFO, format!("Opening Wintun adapter '{}' ({})", self.adapter_name, fmt_ipv4(self.tun_ip)));
         let adapter = WintunAdapter::create_or_open(&self.adapter_name, "Byp").map_err(|e| {
@@ -104,14 +108,19 @@ impl TunnelEngine {
             if self.phys_if_index == 0 || is_virtual_adapter(self.phys_if_index) {
                 self.phys_if_index = phy.if_index;
                 self.phys_gateway = phy.gateway.clone();
-            } else if self.phys_gateway.is_empty() || (self.phys_if_index == phy.if_index && self.phys_gateway == "192.168.1.1") {
-                self.phys_gateway = phy.gateway.clone();
+            } else if self.phys_gateway.is_empty() {
+                self.phys_gateway = find_gateway_by_interface(self.phys_if_index)
+                    .or_else(|| (self.phys_if_index == phy.if_index).then(|| phy.gateway.clone()))
+                    .unwrap_or_default();
             }
             if self.phys_lan_ip == [0, 0, 0, 0] {
                 self.phys_lan_ip = if self.phys_if_index == phy.if_index { phy.lan_ip } else { find_ip_by_interface(self.phys_if_index).unwrap_or(phy.lan_ip) };
             }
         }
         cfg.set_physical_if(self.phys_if_index, Some(&self.phys_gateway), Some(self.phys_lan_ip));
+        if self.phys_if_index == 0 {
+            push_log(LOG_WARN, "No physical IPv4 adapter detected; direct outbound traffic may fail");
+        }
 
         setup_adapter_interface(&self.adapter_name, tun_if_index, self.tun_ip, cfg.mtu());
 
@@ -191,6 +200,7 @@ impl TunnelEngine {
 
         let dns_resolver = Arc::new(DnsResolver::new_live(rt.handle().clone()));
         let udp_manager = Arc::new(UdpManager::new_live(rt.handle().clone()));
+        self.udp_manager = Some(udp_manager.clone());
         crate::packet::SESSIONS.clear();
 
         self.packet_worker = Some(start_packet_worker(
@@ -205,24 +215,26 @@ impl TunnelEngine {
         self.session = Some(session);
         self.adapter = Some(adapter);
         self.worker_runtime = Some(rt);
+        fw_task.join();
         if let Err(route_error) = try_install_two_halves_routes(tun_if_index, &gw_str) {
             return match self.try_stop() {
                 Ok(()) => Err(route_error),
                 Err(cleanup_error) => Err(format!("{route_error}. Cleanup failed: {cleanup_error}")),
             };
         }
-        run_quiet("ipconfig", &["/flushdns"]);
+        flush_dns_cache();
 
         let running_watcher = self.running.clone();
         let bypassed_routes_arc = self.bypassed_routes.clone();
-        let watch_ghost_lane = self.ghost_lane.is_some();
         self.worker_runtime.as_ref().unwrap().spawn(async move {
             while running_watcher.load(Ordering::Acquire) {
-                if watch_ghost_lane {
-                    if let Ok(mut lock) = ENGINE.try_lock() {
-                        if let Some(engine) = lock.as_mut().filter(|e| Arc::ptr_eq(&e.running, &running_watcher)) {
-                            engine.poll_ghost_lane_interface();
-                        }
+                tokio::time::sleep(Duration::from_millis(2000)).await;
+                if !running_watcher.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut lock) = ENGINE.try_lock() {
+                    if let Some(engine) = lock.as_mut().filter(|e| Arc::ptr_eq(&e.running, &running_watcher)) {
+                        engine.poll_physical_interface();
                     }
                 }
                 let c = live_config();
@@ -230,19 +242,11 @@ impl TunnelEngine {
                     c.socks_addr().port(), &c.phys_gateway(), c.phys_if_index(),
                     &bypassed_routes_arc, Some(&running_watcher),
                 );
-                tokio::time::sleep(Duration::from_millis(2000)).await;
             }
         });
 
-        RUNNING.store(true, Ordering::Release);
         push_log(LOG_INFO, format!("Zeltun active on '{}' (MTU={}, Ring={}MB)", self.adapter_name, cfg.mtu(), self.ring_capacity / (1024 * 1024)));
         Ok(())
-    }
-
-    pub fn update_physical_if(&mut self, if_idx: u32, gw: &str, lan_ip: [u8; 4]) {
-        if let Err(error) = self.try_update_physical_if(if_idx, gw, lan_ip) {
-            set_last_error(error);
-        }
     }
 
     pub(crate) fn try_update_physical_if(&mut self, if_idx: u32, gw: &str, lan_ip: [u8; 4]) -> Result<(), String> {
@@ -251,8 +255,10 @@ impl TunnelEngine {
         let target_idx = if if_idx > 0 { if_idx } else { self.phys_if_index };
         let target_ip = if lan_ip != [0; 4] {
             lan_ip
+        } else if let Some(ip) = (target_idx > 0).then(|| find_ip_by_interface(target_idx)).flatten() {
+            ip
         } else if self.ghost_lane.is_some() {
-            find_ip_by_interface(target_idx).ok_or("The new physical adapter has no usable IPv4 address")?
+            return Err("The new physical adapter has no usable IPv4 address".into());
         } else {
             self.phys_lan_ip
         };
@@ -269,14 +275,23 @@ impl TunnelEngine {
         self.phys_gateway = target_gw.clone();
         self.phys_lan_ip = target_ip;
         migrate_bypass_routes(&old_gw, &target_gw, target_idx, &self.bypassed_routes);
+        if let Some(udp) = self.udp_manager.as_ref() {
+            udp.reset_all_sessions();
+        }
         Ok(())
     }
 
-    fn poll_ghost_lane_interface(&mut self) {
-        if find_interface_by_ip(self.phys_lan_ip) == Some(self.phys_if_index) {
+    fn poll_physical_interface(&mut self) {
+        if self.phys_if_index > 0
+            && !is_virtual_adapter(self.phys_if_index)
+            && find_interface_by_ip(self.phys_lan_ip) == Some(self.phys_if_index)
+        {
             return;
         }
-        let result = match find_ip_by_interface(self.phys_if_index) {
+        let result = match (self.phys_if_index > 0 && !is_virtual_adapter(self.phys_if_index))
+            .then(|| find_ip_by_interface(self.phys_if_index))
+            .flatten()
+        {
             Some(ip) => self.try_update_physical_if(self.phys_if_index, "", ip),
             None => {
                 let physical = detect_physical_adapter();
@@ -287,7 +302,7 @@ impl TunnelEngine {
             }
         };
         if let Err(error) = result {
-            eprintln!("[ZELTUN] Ghost Lane adapter refresh failed: {error}");
+            push_log(LOG_WARN, format!("Physical adapter refresh failed: {error}"));
         }
     }
 
@@ -337,16 +352,36 @@ impl TunnelEngine {
         }
     }
 
+    pub(crate) fn clear_bypass_routes(&self) {
+        if let Ok(mut g) = self.bypassed_routes.lock() {
+            for b_ip in g.drain(..) {
+                remove_bypass_route(&fmt_ipv4(b_ip), &self.phys_gateway);
+            }
+        }
+    }
+
+    pub(crate) fn on_socks_changed(&self) {
+        self.sync_bypass_routes_now();
+        if let Some(udp) = self.udp_manager.as_ref() {
+            udp.reset_all_sessions();
+        }
+    }
+
+    pub(crate) fn sync_bypass_routes_now(&self) {
+        let c = live_config();
+        sync_bypass_routes_if_running(
+            c.socks_addr().port(),
+            &c.phys_gateway(),
+            c.phys_if_index(),
+            &self.bypassed_routes,
+            Some(&self.running),
+        );
+    }
+
     pub fn refresh_dns(&self) { apply_adapter_dns_and_nrpt(&self.adapter_name); }
 
     pub fn refresh_ipv6(&self) {
         if live_config().ipv6_block() { install_ipv6_blackhole(); } else { remove_ipv6_blackhole(); }
-    }
-
-    pub fn stop(&mut self) {
-        if let Err(error) = self.try_stop() {
-            set_last_error(error);
-        }
     }
 
     pub(crate) fn try_stop(&mut self) -> Result<(), String> {
@@ -359,8 +394,19 @@ impl TunnelEngine {
         }
         crate::ffi::ACTIVE_CONNS.store(0, Ordering::Release);
         crate::ffi::ACTIVE_UDP.store(0, Ordering::Release);
+        self.udp_manager.take();
         let gw_str = fmt_ipv4(self.tun_gw);
-        cleanup_stale_tun_state(&self.adapter_name, &gw_str);
+        cleanup_stale_tun_state_fast(&gw_str);
+        flush_dns_cache();
+        let fw_adapter = self.adapter_name.clone();
+        let mut fw_cleanup = ThreadJoinGuard::spawn(move || {
+            if !fw_adapter.is_empty() {
+                run_quiet("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={}-IN", fw_adapter)]);
+            }
+            if !fw_adapter.eq_ignore_ascii_case("BYPTUN-CORE") {
+                run_quiet("netsh", &["advfirewall", "firewall", "delete", "rule", "name=BYPTUN-CORE-IN"]);
+            }
+        });
         let native_result = self.ghost_lane.take().map_or(Ok(()), |mut split| {
             let result = split.shutdown();
             if let Some(router) = ROUTER.get() {
@@ -380,6 +426,7 @@ impl TunnelEngine {
             session.end_shared();
         }
         if let Some(mut ad) = self.adapter.take() { ad.close(); }
+        fw_cleanup.join();
         RUNNING.store(false, Ordering::Release);
         push_log(LOG_INFO, "Zeltun tunnel engine stopped.");
         native_result
@@ -389,8 +436,28 @@ impl TunnelEngine {
 impl Drop for TunnelEngine {
     fn drop(&mut self) {
         if let Err(error) = self.try_stop() {
-            eprintln!("[ZELTUN] Closing the tunnel failed: {error}");
+            push_log(LOG_WARN, format!("Closing the tunnel failed: {error}"));
         }
+    }
+}
+
+struct ThreadJoinGuard(Option<std::thread::JoinHandle<()>>);
+
+impl ThreadJoinGuard {
+    fn spawn(task: impl FnOnce() + Send + 'static) -> Self {
+        Self(std::thread::spawn(task).into())
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ThreadJoinGuard {
+    fn drop(&mut self) {
+        self.join();
     }
 }
 

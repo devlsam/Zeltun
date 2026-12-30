@@ -6,7 +6,7 @@ use crate::config::{fmt_ipv4, live_config, parse_ipv4, set_last_error};
 use crate::driver::routes::remove_bypass_route;
 
 use super::diag_hooks::cstr_to_opt;
-use super::{ENGINE, ROUTER, RUNNING};
+use super::{ffi_boundary, ENGINE, ROUTER, RUNNING};
 
 fn parse_opt_ip(raw: Option<&str>, label: &str) -> Result<Option<[u8; 4]>, i32> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else { return Ok(None); };
@@ -24,7 +24,7 @@ pub extern "C" fn zeltun_configure_adapter(
     tun_gw: *const c_char,
     mtu: u32,
 ) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         let name = unsafe { cstr_to_opt(adapter_name) };
         let ip_s = unsafe { cstr_to_opt(tun_ip) };
         let gw_s = unsafe { cstr_to_opt(tun_gw) };
@@ -40,7 +40,7 @@ pub extern "C" fn zeltun_configure_adapter(
 /// Configures Primary/Secondary IPv4 DNS resolvers and NRPT enforcement, applying live if running.
 #[no_mangle]
 pub extern "C" fn zeltun_set_dns(primary_dns: *const c_char, secondary_dns: *const c_char, enable_nrpt: u8) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         let p_s = unsafe { cstr_to_opt(primary_dns) };
         let s_s = unsafe { cstr_to_opt(secondary_dns) };
 
@@ -49,9 +49,8 @@ pub extern "C" fn zeltun_set_dns(primary_dns: *const c_char, secondary_dns: *con
 
         live_config().set_dns(p_ip, s_ip, enable_nrpt != 0);
         if RUNNING.load(Ordering::Acquire) {
-            if let Ok(lock) = ENGINE.lock() {
-                if let Some(eng) = lock.as_ref() { eng.refresh_dns(); }
-            }
+            let lock = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(eng) = lock.as_ref() { eng.refresh_dns(); }
         }
         0
     })
@@ -60,7 +59,7 @@ pub extern "C" fn zeltun_set_dns(primary_dns: *const c_char, secondary_dns: *con
 /// Tunes IPv6 anti-leak blackhole (0=block, 1=allow/system), strict split anti-leak, and UDP timeout (10..600s).
 #[no_mangle]
 pub extern "C" fn zeltun_set_tun_behavior(ipv6_mode: u8, strict_anti_leak: u8, udp_timeout_secs: u32) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         if strict_anti_leak != 0 && super::wfp_stats().is_some() {
             set_last_error("Strict anti-leak mode requires Wintun");
             return -1;
@@ -71,9 +70,8 @@ pub extern "C" fn zeltun_set_tun_behavior(ipv6_mode: u8, strict_anti_leak: u8, u
         crate::config::OPTIONS.set_flag(crate::config::OPT_STRICT_ANTI_LEAK, strict_anti_leak != 0);
 
         if RUNNING.load(Ordering::Acquire) {
-            if let Ok(lock) = ENGINE.lock() {
-                if let Some(eng) = lock.as_ref() { eng.refresh_ipv6(); }
-            }
+            let lock = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(eng) = lock.as_ref() { eng.refresh_ipv6(); }
         }
         0
     })
@@ -82,13 +80,13 @@ pub extern "C" fn zeltun_set_tun_behavior(ipv6_mode: u8, strict_anti_leak: u8, u
 /// Hot-swaps physical adapter index, gateway, and LAN IP without tearing down TUN.
 #[no_mangle]
 pub extern "C" fn zeltun_update_physical_if(phys_if_index: u32, gateway: *const c_char, lan_ip: *const c_char) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         let gw_s = unsafe { cstr_to_opt(gateway) }.unwrap_or_default();
         let lan_s = unsafe { cstr_to_opt(lan_ip) };
         let parsed_lan = lan_s.as_deref().and_then(parse_ipv4).unwrap_or([0, 0, 0, 0]);
 
         if RUNNING.load(Ordering::Acquire) {
-            let result = ENGINE.lock().unwrap().as_mut().map(|engine| {
+            let result = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|engine| {
                 engine.try_update_physical_if(phys_if_index, &gw_s, parsed_lan)
             });
             if let Some(result) = result {
@@ -113,7 +111,7 @@ pub extern "C" fn zeltun_update_physical_if(phys_if_index: u32, gateway: *const 
 /// Hot-swaps upstream SOCKS5 endpoint (e.g. "127.0.0.1:10808") without restarting Wintun.
 #[no_mangle]
 pub extern "C" fn zeltun_set_socks(socks_addr: *const c_char) -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         if super::wfp_stats().is_some() {
             set_last_error("Restart WFP TCP to change its SOCKS5 endpoint");
             return -1;
@@ -126,23 +124,15 @@ pub extern "C" fn zeltun_set_socks(socks_addr: *const c_char) -> i32 {
             set_last_error(format!("Invalid SOCKS5 SocketAddr '{}'", s));
             return -1;
         };
-        live_config().set_socks_addr(parsed);
-        0
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn zeltun_add_bypass_ip(ip_cstr: *const c_char) -> i32 {
-    super::ffi_boundary(-1, || {
-        let Some(s) = (unsafe { cstr_to_opt(ip_cstr) }) else { return -1; };
-        let Some(ip) = parse_ipv4(&s) else {
-            set_last_error(format!("Invalid bypass IP '{}'", s));
+        if parsed.port() == 0 || parsed.ip().is_unspecified() {
+            set_last_error(format!("SOCKS5 endpoint must have a specific IP and nonzero port '{}'", s));
             return -1;
-        };
-        live_config().add_custom_bypass_ip(ip);
+        }
+        live_config().set_socks_addr(parsed);
         if RUNNING.load(Ordering::Acquire) {
-            if let Ok(lock) = ENGINE.lock() {
-                if let Some(eng) = lock.as_ref() { eng.add_bypass_ip_runtime(ip); }
+            let lock = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(eng) = lock.as_ref() {
+                eng.on_socks_changed();
             }
         }
         0
@@ -150,9 +140,30 @@ pub extern "C" fn zeltun_add_bypass_ip(ip_cstr: *const c_char) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn zeltun_add_bypass_ip(ip_cstr: *const c_char) -> i32 {
+    ffi_boundary(-1, || {
+        let Some(s) = (unsafe { cstr_to_opt(ip_cstr) }) else { return -1; };
+        let Some(ip) = parse_ipv4(&s) else {
+            set_last_error(format!("Invalid bypass IP '{}'", s));
+            return -1;
+        };
+        live_config().add_custom_bypass_ip(ip);
+        if RUNNING.load(Ordering::Acquire) {
+            let lock = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(eng) = lock.as_ref() { eng.add_bypass_ip_runtime(ip); }
+        }
+        0
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn zeltun_clear_bypass_ips() -> i32 {
-    super::ffi_boundary(-1, || {
+    ffi_boundary(-1, || {
         live_config().clear_custom_bypass_ips();
+        let lock = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(eng) = lock.as_ref() {
+            eng.clear_bypass_routes();
+        }
         if let Some(r) = ROUTER.get() {
             let gw = live_config().phys_gateway();
             for ip in r.get_bypassed_ips() { remove_bypass_route(&fmt_ipv4(ip), &gw); }

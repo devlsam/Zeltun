@@ -106,7 +106,7 @@ fn apply_split_rules(
         ghost_lane_apps,
         engine
             .as_ref()
-            .map_or(true, |engine| engine.has_ghost_lane()),
+            .is_none_or(|engine| engine.has_ghost_lane()),
     )?;
     if engine
         .as_ref()

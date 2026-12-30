@@ -2,10 +2,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PORT_COUNT: usize = 65536;
 
+static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+
 /// Lock-free NAT session table mapping client ephemeral port (0..65535)
 /// to original destination IP and Port.
 pub struct NatSessionTable {
     slots: Box<[AtomicU64; PORT_COUNT]>,
+}
+
+impl Default for NatSessionTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NatSessionTable {
@@ -25,6 +33,12 @@ impl NatSessionTable {
     pub fn store(&self, port: u16, ip: [u8; 4], dst_port: u16) {
         let raw = pack_nat_session(ip, dst_port);
         self.slots[port as usize].store(raw, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub fn store_if_empty(&self, port: u16, ip: [u8; 4], dst_port: u16) {
+        let raw = pack_nat_session(ip, dst_port);
+        let _ = self.slots[port as usize].compare_exchange(0, raw, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -56,7 +70,8 @@ impl NatSessionTable {
 #[inline(always)]
 pub fn pack_nat_session(ip: [u8; 4], port: u16) -> u64 {
     let ip_val = u32::from_le_bytes(ip) as u64;
-    ip_val | ((port as u64) << 32) | (1u64 << 48)
+    let gen = (NEXT_GEN.fetch_add(1, Ordering::Relaxed) & 0x7fff) << 49;
+    ip_val | ((port as u64) << 32) | (1u64 << 48) | gen
 }
 
 #[inline(always)]

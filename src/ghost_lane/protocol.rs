@@ -62,7 +62,9 @@ pub(super) fn apps<'a>(paths: impl ExactSizeIterator<Item = &'a Vec<u16>>) -> Re
     let mut buffer = vec![0; offset];
     let mut strings = Vec::new();
     for (entry, path) in buffer[HEADER_SIZE..]
-        .chunks_exact_mut(PATH_ENTRY_SIZE)
+        .as_chunks_mut::<PATH_ENTRY_SIZE>()
+        .0
+        .iter_mut()
         .zip(paths)
     {
         add_path(&mut strings, entry, path)?;
@@ -77,7 +79,9 @@ pub(super) fn processes(processes: &[Process]) -> Result<Vec<u8>, String> {
     let mut buffer = vec![0; HEADER_SIZE + processes.len() * PROCESS_ENTRY_SIZE];
     let mut strings = Vec::new();
     for (entry, process) in buffer[HEADER_SIZE..]
-        .chunks_exact_mut(PROCESS_ENTRY_SIZE)
+        .as_chunks_mut::<PROCESS_ENTRY_SIZE>()
+        .0
+        .iter_mut()
         .zip(processes)
     {
         write_u64(entry, u64::from(process.pid));
@@ -97,7 +101,7 @@ pub(super) fn addresses(tunnel: [u8; 4], internet: [u8; 4]) -> [u8; 40] {
 
 pub(super) fn sublayers(guids: [GUID; 2]) -> [u8; 32] {
     let mut buffer = [0; 32];
-    for (bytes, guid) in buffer.chunks_exact_mut(16).zip(guids) {
+    for (bytes, guid) in buffer.as_chunks_mut::<16>().0.iter_mut().zip(guids) {
         bytes[..4].copy_from_slice(&guid.data1.to_le_bytes());
         bytes[4..6].copy_from_slice(&guid.data2.to_le_bytes());
         bytes[6..8].copy_from_slice(&guid.data3.to_le_bytes());

@@ -26,7 +26,7 @@ pub async fn query_dns_over_socks_ep(
         let mut resp_len_buf = [0u8; 2];
         stream.read_exact(&mut resp_len_buf).await.ok()?;
         let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
-        if resp_len > 4096 || resp_len < 12 { return None; }
+        if !(12..=4096).contains(&resp_len) { return None; }
 
         let mut resp = vec![0u8; resp_len];
         stream.read_exact(&mut resp).await.ok()?;
@@ -35,6 +35,10 @@ pub async fn query_dns_over_socks_ep(
 
     match res {
         Ok(Some(mut resp)) if resp.len() >= 12 => {
+            let rcode = resp[3] & 0x0f;
+            if rcode == 2 || rcode == 5 {
+                return None;
+            }
             resp[0] = query[0];
             resp[1] = query[1];
             Some(resp)
@@ -104,6 +108,16 @@ async fn resolve_socks_hedged(
     }
 }
 
+pub(super) async fn resolve_direct_udp(
+    phys_if: u32,
+    lan_ip: [u8; 4],
+    p_dns: [u8; 4],
+    s_dns_opt: Option<[u8; 4]>,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    fallback_direct_udp(phys_if, lan_ip, p_dns, s_dns_opt, query).await
+}
+
 async fn fallback_direct_udp(
     phys_if: u32,
     lan_ip: [u8; 4],
@@ -120,7 +134,7 @@ async fn fallback_direct_udp(
     None
 }
 
-/// Resolves DNS via hedged primary/secondary SOCKS5 TCP, or fast unpoisoned Direct UDP race in `SplitMode::Include`.
+/// Resolves DNS via hedged primary/secondary SOCKS5 TCP, falling back to direct UDP unless strict anti-leak is enabled.
 pub async fn resolve_upstream(
     socks_addr: SocketAddr,
     phys_if: u32,
@@ -129,39 +143,6 @@ pub async fn resolve_upstream(
     s_dns_opt: Option<[u8; 4]>,
     query: &[u8],
 ) -> Option<Vec<u8>> {
-    let fast_include = !OPTIONS.is_enabled(OPT_STRICT_ANTI_LEAK)
-        && crate::ffi::ROUTER
-            .get()
-            .is_some_and(|r| r.get_mode() == crate::router::SplitMode::Include);
-
-    if fast_include {
-        let direct_fut = timeout(
-            Duration::from_millis(250),
-            query_dns_direct_udp_ep(phys_if, lan_ip, p_dns, 53, query),
-        );
-        let socks_fut = resolve_socks_hedged(socks_addr, phys_if, lan_ip, p_dns, s_dns_opt, query);
-        tokio::pin!(direct_fut);
-        tokio::pin!(socks_fut);
-        tokio::select! {
-            res = &mut direct_fut => {
-                if let Ok(Some(resp)) = res {
-                    if super::format::is_valid_unpoisoned_dns_response(&resp) {
-                        return Some(resp);
-                    }
-                }
-                if let Some(r) = socks_fut.await {
-                    return Some(r);
-                }
-            }
-            res = &mut socks_fut => {
-                if let Some(r) = res {
-                    return Some(r);
-                }
-            }
-        }
-        return fallback_direct_udp(phys_if, lan_ip, p_dns, s_dns_opt, query).await;
-    }
-
     if let Some(r) = resolve_socks_hedged(socks_addr, phys_if, lan_ip, p_dns, s_dns_opt, query).await {
         return Some(r);
     }

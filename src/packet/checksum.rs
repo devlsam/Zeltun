@@ -1,4 +1,4 @@
-/// RFC 791, RFC 768, RFC 793, RFC 1624 checksum calculations for IPv4, UDP, and TCP.
+//! RFC 791, RFC 768, RFC 793, RFC 1624 checksum calculations for IPv4, UDP, and TCP.
 
 /// Computes RFC 791 16-bit one's complement sum over an IPv4 header.
 #[inline]
@@ -14,7 +14,7 @@ pub fn calc_ipv4_checksum(hdr: &[u8]) -> u16 {
         sum += w as u32;
         i += 2;
     }
-    if hdr.len() % 2 != 0 {
+    if !hdr.len().is_multiple_of(2) {
         sum += (hdr[hdr.len() - 1] as u32) << 8;
     }
     fold_checksum(sum)
@@ -34,7 +34,7 @@ pub fn calc_icmp_checksum(icmp_msg: &[u8]) -> u16 {
         sum += w as u32;
         i += 2;
     }
-    if icmp_msg.len() % 2 != 0 {
+    if !icmp_msg.len().is_multiple_of(2) {
         sum += (icmp_msg[icmp_msg.len() - 1] as u32) << 8;
     }
     fold_checksum(sum)
@@ -61,7 +61,7 @@ pub fn calc_udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_segment: &[u8]) -
         sum += w as u32;
         i += 2;
     }
-    if udp_segment.len() % 2 != 0 {
+    if !udp_segment.len().is_multiple_of(2) {
         sum += (udp_segment[udp_segment.len() - 1] as u32) << 8;
     }
     let mut res = fold_checksum(sum);
@@ -92,7 +92,7 @@ pub fn calc_tcp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], tcp_segment: &[u8]) -
         sum += w as u32;
         i += 2;
     }
-    if tcp_segment.len() % 2 != 0 {
+    if !tcp_segment.len().is_multiple_of(2) {
         sum += (tcp_segment[tcp_segment.len() - 1] as u32) << 8;
     }
     fold_checksum(sum)
